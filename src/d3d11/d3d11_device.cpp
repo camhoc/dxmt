@@ -1,5 +1,6 @@
 #include "com/com_guid.hpp"
 #include "d3d11_fence.hpp"
+#include "util_mullion_fix.hpp"
 #include "d3d11_input_layout.hpp"
 #include "d3d11_interfaces.hpp"
 #include "d3d11_multithread.hpp"
@@ -1274,7 +1275,10 @@ public:
   virtual HRESULT STDMETHODCALLTYPE CreateFence(UINT64 InitialValue,
                                                 D3D11_FENCE_FLAG Flags,
                                                 REFIID riid, void **ppFence) final {
-    if (feature_flags_ & D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+    // Ported from Mullion 1c8bfa6 (LGPL-2.1+): video-support devices may make fences.
+    // Off: MADEIRA_DXMT_MULLION_VIDEO_FENCE=0 (old: E_FAIL on a video-support device).
+    static const bool video_fence_fix = mullionFix("VIDEO_FENCE");
+    if (!video_fence_fix && (feature_flags_ & D3D11_CREATE_DEVICE_VIDEO_SUPPORT))
       return E_FAIL;
     return dxmt::CreateFence(this, InitialValue, Flags, riid, ppFence);
   };

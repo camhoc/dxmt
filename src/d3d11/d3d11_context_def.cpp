@@ -418,7 +418,7 @@ public:
     ctx_state.current_dynamic_buffer_allocations.clear();
     ctx_state.current_dynamic_texture_allocations.clear();
 
-    *ppCommandList = std::move(ctx_state.current_cmdlist);
+    Com<MTLD3D11CommandList> list = std::move(ctx_state.current_cmdlist);
     device->CreateCommandList((ID3D11CommandList **)&ctx_state.current_cmdlist);
 
     if (RestoreDeferredContextState)
@@ -426,6 +426,13 @@ public:
     else
       ResetD3D11ContextState();
 
+    // ppCommandList is optional: without it the list is released, its commands dropped, as Windows does (Wine's
+    // test_deferred_context_rendering)
+    // Ported from Mullion 912be02 (LGPL-2.1+). Off: MADEIRA_DXMT_MULLION_FINISH_NULL=0 (old: writes through NULL).
+    static const bool finish_null_fix = mullionFix("FINISH_NULL");
+    if (!ppCommandList && finish_null_fix)
+      return E_UNEXPECTED;
+    *ppCommandList = std::move(list);
     return S_OK;
   }
 

@@ -43,6 +43,7 @@
 #include "d3d11_resource.hpp"
 #include "dxmt_texture.hpp"
 #include "util_flags.hpp"
+#include "util_mullion_fix.hpp"
 #include "util_math.hpp"
 #include "util_win32_compat.h"
 
@@ -3785,6 +3786,17 @@ public:
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
       const UINT *pNumConstants
   ) {
+    // a range is a multiple of 16 constants from a multiple of 16, no more than a shader is shown, and comes with
+    // both arrays or neither (Microsoft Learn, VSSetConstantBuffers1). Windows drops a call with another, whole
+    // (Wine's test_constant_buffer_offset)
+    // Ported from Mullion 743b3ad (LGPL-2.1+). Off: MADEIRA_DXMT_MULLION_CB_RANGE=0.
+    static const bool cb_range_fix = mullionFix("CB_RANGE");
+    if (cb_range_fix && !pFirstConstant != !pNumConstants)
+      return;
+    for (unsigned i = 0; cb_range_fix && pFirstConstant && i < NumBuffers; i++)
+      if ((pFirstConstant[i] | pNumConstants[i]) % 16 || pNumConstants[i] > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT)
+        return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
@@ -5545,6 +5557,12 @@ public:
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeCurrentRenderPipeline() {
+    // "The vertex shader stage must always be active for the pipeline to execute" (Graphics pipeline, Microsoft
+    // Learn): a draw without one runs nothing, as when an application binds the shader it failed to create
+    // Ported from Mullion c0ea9df (LGPL-2.1+). Off: MADEIRA_DXMT_MULLION_NO_VS_DRAW=0.
+    static const bool no_vs_fix = mullionFix("NO_VS_DRAW");
+    if (no_vs_fix && !state_.ShaderStages[PipelineStage::Vertex].Shader)
+      return DrawCallStatus::Invalid;
     if (state_.ShaderStages[PipelineStage::Hull].Shader) {
       return FinalizeTessellationRenderPipeline<IndexedDraw>();
     }

@@ -6132,6 +6132,9 @@ madeira_listener_safe(void) {
   return on;
 }
 
+/* 0.2.181 build fix: the legacy copy below calls NtSetEvent before the declaration further down. */
+extern NTSTATUS NtSetEvent(void *handle, void *prev_state);
+
 /* The listener before the race fix, kept for the off switch. */
 typedef struct {
   _Atomic(CFRunLoopRef) runloop_ref;

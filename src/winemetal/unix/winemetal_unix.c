@@ -1518,6 +1518,23 @@ static struct madeira_arch_slot {
 static _Atomic long madeira_arch_inline, madeira_arch_inline_slow;
 static _Atomic uint64_t madeira_arch_inline_add_ns, madeira_arch_inline_create_ns;
 
+/* pso-archive-prompt (Nov 29, adapted from willfaust/dxmt#58 b6fa534 by Shitiz Garg):
+ * pipelines compiled in a session were saved by a timer on madeira_arch_q, a UTILITY
+ * queue that hardly runs while a game fills the cores, so many were never saved and were
+ * compiled again next launch. With MADEIRA_PSO_ARCHIVE_PROMPT unset or 1: the archive
+ * queue runs at USER_INITIATED, and everything unsaved is saved when the app leaves the
+ * foreground. 0 = as before. (Upstream's age-based and second-queue parts are not taken:
+ * they build on upstream archive commits our tree does not have.) */
+static int madeira_arch_prompt_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_PSO_ARCHIVE_PROMPT");
+    on = !(e && !strcmp(e, "0"));
+  }
+  return on;
+}
+static void madeira_arch_flush(void);
+
 static int madeira_arch_inline_on(void) {
   static int on = -1;
   if (on < 0) {
@@ -1566,7 +1583,23 @@ static void madeira_arch_load(id<MTLDevice> device) {
   atomic_store_explicit(&madeira_arch_cap, cap, memory_order_relaxed);
   madeira_arch_device = [device retain];
   madeira_arch_q = dispatch_queue_create("madeira.pso-archive",
-      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+          madeira_arch_prompt_on() ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0));
+  if (madeira_arch_prompt_on()) {   /* pso-archive-prompt */
+    fprintf(stderr, "[pso-archive] prompt saves: archive queue at user-initiated, unsaved pipelines saved "
+                    "when the app leaves the foreground (MADEIRA_PSO_ARCHIVE_PROMPT=0 = as before)\n");
+    @autoreleasepool {
+      NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+      /* by name: no UIKit symbol, so the same source builds for every target */
+      for (NSString *name in @[ @"UIApplicationWillResignActiveNotification",
+                                @"UIApplicationDidEnterBackgroundNotification",
+                                @"UIApplicationWillTerminateNotification" ])
+        [nc addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+          (void)note;
+          madeira_arch_flush();
+        }];
+    }
+  }
   if ((d = opendir(madeira_arch_dir))) {
     while ((e = readdir(d))) {
       char path[1200];
@@ -1746,6 +1779,38 @@ static void madeira_arch_arm(void) {
     }
     if (again) madeira_arch_arm();
   });
+}
+
+/* pso-archive-prompt: on madeira_arch_q (so saves stay in one order, as before), save the
+ * queue's open archive and every slot with unsaved adds, waiting for an add in progress. */
+static void madeira_arch_flush_now(void) {
+  fprintf(stderr, "[pso-archive] the app is leaving the foreground: unsaved pipelines are saved now\n");
+  dispatch_sync(madeira_arch_q, ^{
+    if (madeira_arch_open_n) madeira_arch_save();
+    for (unsigned i = 0; i < MADEIRA_ARCH_SLOTS; i++) {
+      struct madeira_arch_slot *s = &madeira_arch_slots[i];
+      os_unfair_lock_lock(&s->lock);
+      if (s->n) {
+        @autoreleasepool { madeira_arch_save_archive(s->open, s->n); }
+        [s->open release];
+        s->open = nil;
+        s->n = 0;
+      }
+      os_unfair_lock_unlock(&s->lock);
+    }
+  });
+}
+/* Any thread (a notification's poster): returns at once. iOS may never run this process
+ * again, so the expiring activity asks for the time to finish. */
+static void madeira_arch_flush(void) {
+  if (!madeira_arch_q) return;
+#if TARGET_OS_IOS
+  [[NSProcessInfo processInfo] performExpiringActivityWithReason:@"madeira.pso-archive" usingBlock:^(BOOL expired) {
+    if (!expired) madeira_arch_flush_now();
+  }];
+#else
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ madeira_arch_flush_now(); });
+#endif
 }
 
 /* A pipeline the saved chunks did not have, created: add its functions to the

@@ -17,17 +17,26 @@ namespace dxmt {
  * (mugnimaestra). Madeira change: OFF by default (upstream on) and event
  * queries only (our occlusion query API differs; not ported).
  * env.MADEIRA_D3D11_GETDATA_PARK = 1 in ONE game's own config turns it on. */
+/* madeira [getdata-rest]: 2 = the parked thread sleeps instead of yielding in a
+ * loop, and occlusion queries are covered too. */
+static int
+d3d11GetDataParkMode() {
+  static const int mode = [] {
+    auto value = env::getEnvVar("MADEIRA_D3D11_GETDATA_PARK");
+    int m = value == "1" ? 1 : value == "2" ? 2 : 0;
+    Logger::info(
+        "[d3d11-getdata-park] rev=dxmt-getdata-park-2 " +
+        std::string(m == 2 ? "rest" : m ? "on" : "off") +
+        " (MADEIRA_D3D11_GETDATA_PARK=1 parks event-query GetData spin loops, 2 sleeps in them)"
+    );
+    return m;
+  }();
+  return mode;
+}
+
 static bool
 d3d11GetDataParkEnabled() {
-  static const bool enabled = [] {
-    bool on = env::getEnvVar("MADEIRA_D3D11_GETDATA_PARK") == "1";
-    Logger::info(
-        "[d3d11-getdata-park] rev=dxmt-getdata-park-1 " + std::string(on ? "on" : "off") +
-        " (MADEIRA_D3D11_GETDATA_PARK=1 parks event-query GetData spin loops)"
-    );
-    return on;
-  }();
-  return enabled;
+  return d3d11GetDataParkMode() != 0;
 }
 
 static uint64_t
@@ -500,10 +509,15 @@ public:
     }
     case D3D11_QUERY_OCCLUSION:
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
-      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->End())
+      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->End()) {
+        auto occlusion = static_cast<MTLD3D11OcclusionQuery *>(pAsync);   /* madeira [getdata-rest] */
+        occlusion->rest_target_seq = cmd_queue.CurrentSeqId();
+        occlusion->rest_polls = 0;
+        occlusion->rest_last_poll_ns = 0;
         EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
           enc.endVisibilityResultQuery(std::move(query));
         });
+      }
       if (!d3d11OcclusionNoFlushEnabled())
         promote_flush = true;
       break;
@@ -521,6 +535,38 @@ public:
       ERR("Unknown query type ", desc.Query);
       break;
     }
+  }
+
+  /* madeira [getdata-rest]: GetData of an occlusion query. A game that asks the
+   * same query again and again with nothing in between sleeps on the CPU fence of
+   * the chunk that ends the query: the finish thread stores the result just
+   * before it signals that fence. */
+  HRESULT
+  GetOcclusionData(MTLD3D11OcclusionQuery *query, void *data, UINT &flags) {
+    HRESULT hr = query->GetData(data);
+    if (hr != S_FALSE || d3d11GetDataParkMode() != 2 || !query->rest_target_seq)
+      return hr;
+    uint64_t now = d3d11SteadyNowNs();
+    if (query->rest_last_poll_ns && now - query->rest_last_poll_ns <= kQueryRestGapNanos)
+      query->rest_polls++;
+    else
+      query->rest_polls = 1;
+    query->rest_last_poll_ns = now;
+    if (query->rest_polls <= kEventPollsBeforePark)
+      return hr;
+    query->rest_polls = kEventPollsBeforePark;
+    if (query->rest_target_seq >= cmd_queue.CurrentSeqId()) {
+      if (flags & D3D11_ASYNC_GETDATA_DONOTFLUSH)
+        return hr;   /* asked not to flush: the result can't arrive yet, so don't sleep on it */
+      cmd_queue.CurrentFrameStatistics().event_stall++;
+      Flush();
+    }
+    if (cmd_queue.RestCPUFence(query->rest_target_seq, kQueryRestNanos))
+      hr = query->GetData(data);
+    else
+      flags |= D3D11_ASYNC_GETDATA_DONOTFLUSH;   /* committed above or earlier */
+    query->rest_last_poll_ns = d3d11SteadyNowNs();
+    return hr;
   }
 
   HRESULT
@@ -565,7 +611,10 @@ public:
     /* dxmt-getdata-park-1: after a tight burst of S_FALSE polls, flush if the
      * target chunk is not committed yet, then park on the CPU fence (bounded). */
     if (hr == S_FALSE && event_query && d3d11GetDataParkEnabled()) {
-      uint32_t burst = event_query->RecordPendingPoll(d3d11SteadyNowNs());
+      const bool rest = d3d11GetDataParkMode() == 2;   /* madeira [getdata-rest] */
+      uint32_t burst = event_query->RecordPendingPoll(
+          d3d11SteadyNowNs(), rest ? kQueryRestGapNanos : kEventPollBurstGapNanos
+      );
       if (burst > kEventPollsBeforePark && query_target_seq != 0) {
         if (query_target_seq >= cmd_queue.CurrentSeqId()) {
           cmd_queue.CurrentFrameStatistics().event_stall++;
@@ -573,7 +622,8 @@ public:
         }
         GetDataFlags |= D3D11_ASYNC_GETDATA_DONOTFLUSH;
         bool parked_and_signaled = false;
-        if (cmd_queue.WaitCPUFenceBounded(query_target_seq, kEventPollParkNanos)) {
+        if (rest ? cmd_queue.RestCPUFence(query_target_seq, kQueryRestNanos)
+                 : cmd_queue.WaitCPUFenceBounded(query_target_seq, kEventPollParkNanos)) {
           if (event_query->CheckEventState(cmd_queue.SignaledEventSeqId()) == EventState::Signaled) {
             hr = S_OK;
             parked_and_signaled = true;
@@ -593,13 +643,13 @@ public:
     case D3D11_QUERY_OCCLUSION: {
       uint64_t null_data;
       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
+      hr = GetOcclusionData(static_cast<MTLD3D11OcclusionQuery *>(pAsync), data_ptr, GetDataFlags);
       break;
     }
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
       BOOL null_data;
       BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
+      hr = GetOcclusionData(static_cast<MTLD3D11OcclusionQuery *>(pAsync), data_ptr, GetDataFlags);
       break;
     }
     case D3D11_QUERY_TIMESTAMP: {

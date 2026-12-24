@@ -69,6 +69,7 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
     accumulated_value_ = 0;
     state_ = QueryState::Issued;
     query_ = deferred_query;
+    rest_target_seq = 0;   /* madeira [getdata-rest] */
   };
 };
 

@@ -399,6 +399,14 @@ public:
   // watermark reached seq before the deadline.
   bool WaitCPUFenceBounded(uint64_t seq, uint64_t timeout_ns);
 
+  // madeira [getdata-rest]: the same promise, but the thread really sleeps.
+  // The yield loop above keeps a core at 100% whenever nothing else is
+  // runnable, which on an iPhone is heat and lost clock speed for the threads
+  // and the GPU that the poller is waiting for.
+  bool RestCPUFence(uint64_t seq, uint64_t timeout_ns) {
+    return cpu_coherent.waitFor(seq, timeout_ns);
+  }
+
   std::tuple<WMT::Buffer, uint64_t>
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);

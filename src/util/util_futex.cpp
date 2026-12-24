@@ -92,6 +92,19 @@ address_wait(const void *addr, const void *compare, size_t size) {
   RtlWaitOnAddress(addr, compare, (SIZE_T)size, nullptr);
 }
 
+bool
+have_timed_address_wait() {
+  return true;
+}
+
+void
+address_wait_for(const void *addr, const void *compare, size_t size, uint64_t timeout_ns) {
+  LARGE_INTEGER timeout;
+  /* negative = relative, in 100 ns units; never 0, which would only poll */
+  timeout.QuadPart = -(LONGLONG)(timeout_ns < 100 ? 1 : timeout_ns / 100);
+  RtlWaitOnAddress(addr, compare, (SIZE_T)size, &timeout);
+}
+
 void
 address_wake_one(const void *addr) {
   RtlWakeAddressSingle(addr);
@@ -111,6 +124,12 @@ address_wake_all(const void *addr) {
  * still needs both arms to link. */
 void
 address_wait(const void *, const void *, size_t) {}
+bool
+have_timed_address_wait() {
+  return false;
+}
+void
+address_wait_for(const void *, const void *, size_t, uint64_t) {}
 void
 address_wake_one(const void *) {}
 void

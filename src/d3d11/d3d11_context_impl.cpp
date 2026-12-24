@@ -3118,7 +3118,8 @@ public:
 
   bool
   ValidateSetRenderTargets(
-      UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
+      UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView,
+      bool *pTooLarge = nullptr
   ) {
     const MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr;
 
@@ -3147,8 +3148,11 @@ public:
               return false;
           }
           // TODO: check all RTVs have the same size
-          if (width < props.Width || height < props.Height)
+          if (width < props.Width || height < props.Height) {
+            if (pTooLarge)
+              *pTooLarge = true;
             return false;
+          }
           // render_target_array_length will be 1 only if all render targets are array
           render_target_array_length = std::min(render_target_array_length, props.RenderTargetArrayLength);
           width = std::min(width, props.Width);
@@ -3314,9 +3318,26 @@ public:
     bool should_invalidate_pass = false;
 
     if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) {
-      if (!ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, pDepthStencilView)) {
-        WARN("OMSetRenderTargets: invalid render targets");
-        return;
+      bool too_large = false;
+      ID3D11DepthStencilView *pLeftOut = nullptr;
+      if (!ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, pDepthStencilView, &too_large)) {
+        // madeira [dxmt-rt-over-depth]: a render target larger than the depth buffer is a pass Windows draws
+        // (Black Ops III's upscaling pass, found by Siliconium). Metal needs every attachment to cover the pass,
+        // so it is drawn without the depth buffer instead of into the targets bound before.
+        // env.MADEIRA_D3D11_RT_OVER_DEPTH = 1; unset/0: refused as before, and the log says so.
+        static const bool rt_over_depth = env::getEnvVar("MADEIRA_D3D11_RT_OVER_DEPTH") == "1";
+        static std::atomic<unsigned> seen = {0};
+        const bool fits = too_large && pDepthStencilView && ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, nullptr);
+        if (fits && seen.fetch_add(1, std::memory_order_relaxed) < 4)
+          ERR("[rt-over-depth] a render target is larger than the depth buffer: ",
+              rt_over_depth ? "drawn without the depth buffer" : "refused (env.MADEIRA_D3D11_RT_OVER_DEPTH = 1 draws it)");
+        if (fits && rt_over_depth) {
+          pLeftOut = pDepthStencilView;
+          pDepthStencilView = nullptr;
+        } else {
+          WARN("OMSetRenderTargets: invalid render targets");
+          return;
+        }
       }
       auto &BoundRTVs = state_.OutputMerger.RTVs;
       constexpr unsigned RTVSlotCount = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
@@ -3349,6 +3370,7 @@ public:
         }
         state_.OutputMerger.DSV = nullptr;
       }
+      state_.OutputMerger.DSVLeftOut = static_cast<D3D11DepthStencilView *>(pLeftOut);
     }
 
     if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS) {
@@ -3426,6 +3448,8 @@ public:
     if (ppDepthStencilView) {
       if (state_.OutputMerger.DSV) {
         state_.OutputMerger.DSV->QueryInterface(IID_PPV_ARGS(ppDepthStencilView));
+      } else if (state_.OutputMerger.DSVLeftOut) {
+        state_.OutputMerger.DSVLeftOut->QueryInterface(IID_PPV_ARGS(ppDepthStencilView));
       } else {
         *ppDepthStencilView = nullptr;
       }
@@ -5036,7 +5060,8 @@ public:
                                     ? bc_decode_kind(cmd.DstFormat.PixelFormat) : 0;
           const uint32_t lw = std::max(1u, (dst->width() << mip_bias) >> cmd.Dst.MipLevel);
           const uint32_t lh = std::max(1u, (dst->height() << mip_bias) >> cmd.Dst.MipLevel);
-          if (cmd.Dst.MipLevel + 1 == mip_bias && (dst->lostLevels() & 1u) && drop_kind &&
+          /* dxmt-astc-clamp: the refill writes texels, an ASTC texture holds blocks. */
+          if (!dst->astcStorage() && cmd.Dst.MipLevel + 1 == mip_bias && (dst->lostLevels() & 1u) && drop_kind &&
               cmd.DstSize.depth == 1 && cmd.DstOrigin.x == 0 && cmd.DstOrigin.y == 0 &&
               cmd.DstSize.width == lw && cmd.DstSize.height == lh &&
               !device->GetMTLDevice().supportsBCTextureCompression()) {
@@ -5188,7 +5213,8 @@ public:
 
       /* ml1252: REFILL LEVELS A CLAMPED COPY LOST -- see RefillLostLevels. The
        * level just uploaded is decoded in bc_decoded; the one below it may be lost. */
-      if (mip_bias && bc_decoded && refill_full_level && ((refill_dst->lostLevels() >> (refill_level + 1)) & 1u)) {
+      if (mip_bias && bc_decoded && refill_full_level && !refill_dst->astcStorage() &&
+          ((refill_dst->lostLevels() >> (refill_level + 1)) & 1u)) {
         PerfTimer _t{g_perf.refill_ns};   /* ml1254 */
         RefillLostLevels(refill_dst, bc_decoded.get(), std::max(1u, refill_dst->width() >> refill_level),
                          std::max(1u, refill_dst->height() >> refill_level), bc_kind, refill_level + 1, refill_slice);

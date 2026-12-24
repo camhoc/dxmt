@@ -125,11 +125,17 @@ constexpr uint32_t kEventPollsBeforePark = 16;
 constexpr uint64_t kEventPollParkNanos = 250 * 1000;
 constexpr uint64_t kEventPollBurstGapNanos = 250 * 1000;
 
+/* madeira [getdata-rest] (MADEIRA_D3D11_GETDATA_PARK=2): the longest single
+ * sleep, and how close together the polls must be to count as a loop that does
+ * nothing else. A game that works between two polls is never put to sleep. */
+constexpr uint64_t kQueryRestNanos = 500 * 1000;
+constexpr uint64_t kQueryRestGapNanos = 50 * 1000;
+
 struct MTLD3D11EventQuery : public ID3D11Query1 {
   virtual void Issue(uint64_t current_seq_id, uint64_t chunk_seq_id = 0) = 0;
   virtual EventState CheckEventState(uint64_t coherent_seq_id) = 0;
   virtual uint64_t TargetChunkSeqId() const = 0;
-  virtual uint32_t RecordPendingPoll(uint64_t now_ns) = 0;
+  virtual uint32_t RecordPendingPoll(uint64_t now_ns, uint64_t gap_ns = kEventPollBurstGapNanos) = 0;
   virtual void NoteParkReturn(uint64_t now_ns) = 0;
 };
 
@@ -172,9 +178,9 @@ public:
 
   uint64_t TargetChunkSeqId() const override { return target_chunk_seq_id; }
 
-  uint32_t RecordPendingPoll(uint64_t now_ns) override {
+  uint32_t RecordPendingPoll(uint64_t now_ns, uint64_t gap_ns = kEventPollBurstGapNanos) override {
     poll_burst = last_pending_poll_ns && now_ns >= last_pending_poll_ns &&
-                         now_ns - last_pending_poll_ns <= kEventPollBurstGapNanos
+                         now_ns - last_pending_poll_ns <= gap_ns
                      ? std::min(poll_burst + 1, kEventPollsBeforePark + 1)
                      : 1;
     last_pending_poll_ns = now_ns;
@@ -198,6 +204,12 @@ public:
   virtual VisibilityResultQuery *Begin() = 0;
   virtual VisibilityResultQuery *End() = 0;
   virtual void DoDeferredQuery(VisibilityResultQuery *deferred_query) = 0;
+
+  /* madeira [getdata-rest]: the chunk that End() was recorded in, 0 = not known
+   * (command lists), and the run of unanswered polls since then. */
+  uint64_t rest_target_seq = 0;
+  uint64_t rest_last_poll_ns = 0;
+  uint32_t rest_polls = 0;
 };
 
 HRESULT CreateOcclusionQuery(MTLD3D11Device *pDevice,

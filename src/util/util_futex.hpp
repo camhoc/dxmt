@@ -133,6 +133,16 @@ WaitBackend backend();
  */
 void address_wait(const void *addr, const void *compare, size_t size);
 
+/**
+ * \brief address_wait() with a limit, in nanoseconds.  madeira [getdata-rest].
+ *
+ * May return spuriously.  Unlike the other calls here it may be used whatever
+ * backend() says, as long as the waking side calls address_wake_all() itself;
+ * have_timed_address_wait() says whether this target has it at all.
+ */
+bool have_timed_address_wait();
+void address_wait_for(const void *addr, const void *compare, size_t size, uint64_t timeout_ns);
+
 void address_wake_one(const void *addr);
 void address_wake_all(const void *addr);
 

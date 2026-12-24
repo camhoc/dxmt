@@ -696,6 +696,23 @@ MipClampAutoBias(uint32_t width, uint32_t height, uint32_t mip_levels) {
   return bias;
 }
 
+/* MADEIRA (dxmt-astc-clamp): env.MADEIRA_DXMT_ASTC_CLAMP = N (0..4, default 0).
+ * N > 0 drops up to N top levels of each texture stored as ASTC that arrives
+ * with its data, and lets that storage replace RGBA8 under an explicit
+ * d3d11.mipClampBC too. */
+static uint32_t
+AstcClampLevels() {
+  static const uint32_t n = [] {
+    const std::string v = env::getEnvVar("MADEIRA_DXMT_ASTC_CLAMP");
+    const uint32_t levels = (uint32_t)std::max(0, std::min(4, std::atoi(v.c_str())));
+    if (levels)
+      ERR("[astc-clamp] on: up to ", levels, " top levels dropped from textures stored as ASTC "
+          "(off: env.MADEIRA_DXMT_ASTC_CLAMP = 0)");
+    return levels;
+  }();
+  return n;
+}
+
 /* NV12 video frames: a buffer-backed texture (see the descriptor code), shared
  * only inside the process, which is where Media Foundation and the game live. */
 static HRESULT
@@ -793,14 +810,25 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     /* MADEIRA (dxmt-bc-astc): a BC texture that is only ever sampled is stored as
      * ASTC 4x4 on a GPU without BC, a quarter of RGBA8. A quarter is also what the
      * mip clamp aims for, so the automatic clamp is not applied on top; an explicit
-     * d3d11.mipClampBC keeps the RGBA8 path its refill code works on. */
-    astc_storage = !cached_clamp && bc_astc_requested() && bc_astc_kind(info.pixel_format) &&
+     * d3d11.mipClampBC keeps the RGBA8 path its refill code works on, unless the
+     * dxmt-astc-clamp switch is on and the texture arrives with its data. */
+    const uint32_t astc_clamp = pInitialData ? AstcClampLevels() : 0;
+    astc_storage = (!cached_clamp || astc_clamp) && bc_astc_requested() && bc_astc_kind(info.pixel_format) &&
                    (finalDesc.Usage == D3D11_USAGE_DEFAULT || finalDesc.Usage == D3D11_USAGE_IMMUTABLE) &&
                    finalDesc.BindFlags == D3D11_BIND_SHADER_RESOURCE && !finalDesc.CPUAccessFlags &&
                    finalDesc.SampleDesc.Count <= 1 && auto_misc_ok &&
                    !pDevice->GetMTLDevice().supportsBCTextureCompression();
     if (astc_storage) {
-      /* no clamp */
+      if (eligible && astc_clamp)
+        mip_bias = mip_clamp::AstcClampBias(astc_clamp, finalDesc.Width, finalDesc.Height, finalDesc.MipLevels);
+      if (mip_bias) {
+        static std::atomic<uint64_t> astc_n{0};
+        const uint64_t n = astc_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (mip_clamp::ShouldLogClamp(n))
+          ERR("[astc-clamp] #", n, " ", finalDesc.Width, "x", finalDesc.Height, " mips ", finalDesc.MipLevels,
+              " -> ", finalDesc.Width >> mip_bias, "x", finalDesc.Height >> mip_bias, " mips ",
+              finalDesc.MipLevels - mip_bias, " arr=", finalDesc.ArraySize);
+      }
     } else if (eligible && cached_clamp) {
       mip_bias = mip_clamp::ClampBias((uint32_t)cached_clamp, finalDesc.Width, finalDesc.Height,
                                       finalDesc.MipLevels, false);

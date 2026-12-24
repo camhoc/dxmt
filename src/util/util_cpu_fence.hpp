@@ -30,6 +30,30 @@ public:
         return;
     } while (!value_.compare_exchange_weak(current, value, std::memory_order_release, std::memory_order_relaxed));
     dxmt::atomic_notify_all(value_);
+    /* madeira [getdata-rest]: notify_all above goes through std::atomic on the
+     * 64-bit builds and does not reach a thread parked in waitFor(). The fence
+     * pairs with the seq_cst increment there: either this load sees the waiter,
+     * or the waiter's own load sees the new value and it does not park. */
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (timed_waiters_.load(std::memory_order_relaxed))
+      futex::address_wake_all(&value_);
+  }
+
+  /* madeira [getdata-rest]: sleep until the value is reached, for at most
+   * timeout_ns. One park only: it may return early, and the caller asks again.
+   * Returns whether the value was reached. */
+  bool waitFor(uint64_t value, uint64_t timeout_ns) {
+    auto current = value_.load(std::memory_order_acquire);
+    if (current >= value)
+      return true;
+    if (!futex::have_timed_address_wait())
+      return false;
+    timed_waiters_.fetch_add(1, std::memory_order_seq_cst);
+    current = value_.load(std::memory_order_seq_cst);
+    if (current < value)
+      futex::address_wait_for(&value_, &current, sizeof(current), timeout_ns);
+    timed_waiters_.fetch_sub(1, std::memory_order_relaxed);
+    return value_.load(std::memory_order_acquire) >= value;
   }
 
   uint64_t signaledValue() {
@@ -41,5 +65,6 @@ public:
 
 private:
   std::atomic<uint64_t> value_;
+  std::atomic<uint32_t> timed_waiters_ = {0u};
 };
 } // namespace dxmt

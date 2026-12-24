@@ -334,6 +334,18 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   dxmt::mutex mutex_cs_;
 
+  /* madeira [dxmt-compile-join], after protium's dxmt 0009 (github.com/0xLeathery/protium, LGPL-2.1-or-later):
+   * scheduler_ is declared before the maps above, so it was destroyed after them, and a device released
+   * while pipelines were compiling freed them under a running worker. This member is last, so it goes first
+   * and joins the workers while every map is still there. env.MADEIRA_D3D11_COMPILE_JOIN = 0: as before. */
+  struct StopWorkersFirst {
+    task_scheduler<ThreadpoolWork *> &scheduler;
+    ~StopWorkersFirst() {
+      if (env::getEnvVar("MADEIRA_D3D11_COMPILE_JOIN") == "1")
+        scheduler.stop();
+    }
+  } stop_workers_first_{scheduler_};
+
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);

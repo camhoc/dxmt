@@ -21,6 +21,9 @@ public:
   task_scheduler();
   ~task_scheduler();
 
+  /* joins the workers, which first finish what they are running; later calls do nothing */
+  void stop();
+
   uint64_t
   get_running_threads() {
     return running.load(std::memory_order_relaxed);
@@ -56,6 +59,10 @@ template <typename Task> task_scheduler<Task>::task_scheduler() {
 }
 
 template <typename Task> task_scheduler<Task>::~task_scheduler() {
+  stop();
+}
+
+template <typename Task> void task_scheduler<Task>::stop() {
   destroyed.store(true);
   worker_cond_.notify_all();
 

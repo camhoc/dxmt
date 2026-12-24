@@ -582,6 +582,10 @@ struct DXSO_SHADER_PSO_PIXEL_SHADER_DATA {
      constant carrying no runtime blob. Mirrors the SM50 (DXBC) sibling's
      SM50_SHADER_PSO_PIXEL_SHADER_DATA::unorm_output_reg_mask. */
   uint32_t unorm_output_reg_mask;
+  /* madeira [d3d9-varyings]: bit i = the shader's i-th dcl names a
+     semantic the paired vertex function does not produce; its register
+     reads zero (dxso_missing_ps_inputs, madeira_d3d9_varyings.hpp). */
+  uint32_t missing_input_mask;
 };
 
 /* PS-only specialisation: per-stage texture kind. SM 1.0..1.3 PS has

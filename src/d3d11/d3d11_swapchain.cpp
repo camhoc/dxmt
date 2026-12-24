@@ -210,7 +210,7 @@ public:
      * additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-22. A chain without its back buffer must not
      * reach the game: with env.MADEIRA_SWAP_INIT_FAIL = 1 creation answers the error. Unset or 0: as before, but the
      * failure is logged. */
-    initial = ResizeBuffers(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
+    initial = ResizeBuffersBase(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
     if (FAILED(initial)) {
       const bool report = env::getEnvVar("MADEIRA_SWAP_INIT_FAIL") == "1";
       static std::atomic<unsigned> failed{0};
@@ -268,7 +268,8 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   Present(UINT sync_interval, UINT flags) final {
-    return Present1(sync_interval, flags, nullptr);
+    // hook-once: an overlay or mod that hooks both Present and Present1 must see one of them per frame.
+    return HookOnce() ? PresentBase(sync_interval, flags, nullptr) : Present1(sync_interval, flags, nullptr);
   };
 
   HRESULT
@@ -501,11 +502,24 @@ public:
     return S_OK;
   };
 
+  // From DXMT ca4f7fb (Feifan He): a method that can be hooked must not call another one that can.
+  // MADEIRA_DXMT_HOOK_ONCE=0 is the old way.
+  static bool
+  HookOnce() {
+    static const bool on = env::getEnvVar("MADEIRA_DXMT_HOOK_ONCE") != "0";
+    return on;
+  }
+
   DXMT_HOTPATCHABLE
   HRESULT
   STDMETHODCALLTYPE
   ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format,
                 UINT flags) final {
+    return ResizeBuffersBase(BufferCount, Width, Height, Format, flags);
+  }
+
+  HRESULT
+  ResizeBuffersBase(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT flags) {
     /* BufferCount ignored */
     if (Width == 0 || Height == 0) {
       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
@@ -764,6 +778,11 @@ public:
   STDMETHODCALLTYPE
   Present1(UINT SyncInterval, UINT PresentFlags,
            const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
+    return PresentBase(SyncInterval, PresentFlags, pPresentParameters);
+  }
+
+  HRESULT
+  PresentBase(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) {
     if (SyncInterval > 4)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -1222,7 +1241,8 @@ public:
                          const UINT *pCreationNodeMask,
                          IUnknown *const *ppPresentQueue) override {
     WARN("DXGISwapChain3::ResizeBuffers1: ignoring d3d12 related parameters");
-    return ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
+    return HookOnce() ? ResizeBuffersBase(BufferCount, Width, Height, Format, SwapChainFlags)
+                      : ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
   }
 
   HRESULT STDMETHODCALLTYPE

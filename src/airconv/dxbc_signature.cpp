@@ -17,6 +17,7 @@
  */
 
 #include "dxbc_converter.hpp"
+#include "madeira_shader_fixes.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <format>
@@ -183,6 +184,11 @@ void handle_signature_vs(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_OutputDeclSIV.Name;
+    /* madeira [shader-fixes]: two of these can share a register (o1.xy and o1.zw), so the name goes by the semantic's index, as
+     * upstream DXMT 60a9acb; by register, both were called the same and Metal refused the function. */
+    auto clip_index = madeira_shader_fixes()
+                        ? findOutputElement([=](Signature sig) { return sig.reg() == reg && (sig.mask() & mask) != 0; }).semanticIndex()
+                        : reg;
     switch (siv) {
     case D3D10_SB_NAME_CLIP_DISTANCE: {
       for (unsigned i = 0; i < 4; i++) {
@@ -193,7 +199,7 @@ void handle_signature_vs(
         }
       }
       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
-        .user = std::format("SV_ClipDistance{}", reg),
+        .user = std::format("SV_ClipDistance{}", clip_index),
         .type = msl_float4,
       });
       signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -215,7 +221,7 @@ void handle_signature_vs(
         }
       }
       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
-        .user = std::format("SV_CullDistance{}", reg),
+        .user = std::format("SV_CullDistance{}", clip_index),
         .type = msl_float4,
       });
       signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -380,6 +386,11 @@ void handle_signature_ps(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_InputPSDeclSIV.Name;
+    /* madeira [shader-fixes]: two of these can share a register (o1.xy and o1.zw), so the name goes by the semantic's index, as
+     * upstream DXMT 60a9acb; by register, both were called the same and Metal refused the function. */
+    auto clip_index = madeira_shader_fixes()
+                        ? findInputElement([=](Signature sig) { return sig.reg() == reg && (sig.mask() & mask) != 0; }).semanticIndex()
+                        : reg;
     auto interpolation =
       to_air_interpolation(Inst.m_InputPSDeclSIV.InterpolationMode);
     uint32_t assigned_index;
@@ -406,7 +417,7 @@ void handle_signature_ps(
       break;
     case D3D10_SB_NAME_CLIP_DISTANCE:
       assigned_index = func_signature.DefineInput(InputFragmentStageIn{
-        .user = std::format("SV_ClipDistance{}", reg),
+        .user = std::format("SV_ClipDistance{}", clip_index),
         .type = msl_float4,
         .interpolation = interpolation,
         .pull_mode = false
@@ -414,7 +425,7 @@ void handle_signature_ps(
       break;
     case D3D10_SB_NAME_CULL_DISTANCE:
       assigned_index = func_signature.DefineInput(InputFragmentStageIn{
-        .user = std::format("SV_CullDistance{}", reg),
+        .user = std::format("SV_CullDistance{}", clip_index),
         .type = msl_float4,
         .interpolation = interpolation,
         .pull_mode = false
@@ -945,6 +956,11 @@ void handle_signature_ds(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_OutputDeclSIV.Name;
+    /* madeira [shader-fixes]: two of these can share a register (o1.xy and o1.zw), so the name goes by the semantic's index, as
+     * upstream DXMT 60a9acb; by register, both were called the same and Metal refused the function. */
+    auto clip_index = madeira_shader_fixes()
+                        ? findOutputElement([=](Signature sig) { return sig.reg() == reg && (sig.mask() & mask) != 0; }).semanticIndex()
+                        : reg;
     switch (siv) {
     case D3D10_SB_NAME_CLIP_DISTANCE: {
       for (unsigned i = 0; i < 4; i++) {
@@ -956,7 +972,7 @@ void handle_signature_ds(
       }
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       func_signature.DefineMeshVertexOutput(OutputMeshData{
-        .user = std::format("SV_ClipDistance{}", reg),
+        .user = std::format("SV_ClipDistance{}", clip_index),
         .type = msl_float4,
         .index = mesh_vertex_data_index
       });
@@ -976,7 +992,7 @@ void handle_signature_ds(
       }
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       func_signature.DefineMeshVertexOutput(OutputMeshData{
-        .user = std::format("SV_CullDistance{}", reg),
+        .user = std::format("SV_CullDistance{}", clip_index),
         .type = msl_float4,
         .index = mesh_vertex_data_index
       });
@@ -1216,6 +1232,11 @@ handle_signature_gs(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_OutputDeclSIV.Name;
+    /* madeira [shader-fixes]: two of these can share a register (o1.xy and o1.zw), so the name goes by the semantic's index, as
+     * upstream DXMT 60a9acb; by register, both were called the same and Metal refused the function. */
+    auto clip_index = madeira_shader_fixes()
+                        ? findOutputElement([=](Signature sig) { return sig.reg() == reg && (sig.mask() & mask) != 0; }).semanticIndex()
+                        : reg;
     switch (siv) {
     case D3D10_SB_NAME_CLIP_DISTANCE: {
       for (unsigned i = 0; i < 4; i++) {
@@ -1225,7 +1246,7 @@ handle_signature_gs(
       }
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       func_signature.DefineMeshVertexOutput(OutputMeshData{
-        .user = std::format("SV_ClipDistance{}", reg),
+        .user = std::format("SV_ClipDistance{}", clip_index),
         .type = msl_float4,
         .index = mesh_vertex_data_index
       });
@@ -1243,7 +1264,7 @@ handle_signature_gs(
       }
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       func_signature.DefineMeshVertexOutput(OutputMeshData{
-        .user = std::format("SV_CullDistance{}", reg),
+        .user = std::format("SV_CullDistance{}", clip_index),
         .type = msl_float4,
         .index = mesh_vertex_data_index
       });

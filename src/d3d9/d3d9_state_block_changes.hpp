@@ -3,6 +3,8 @@
 #include "d3d9.h"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 // The per-category + per-render-state change-tracking mask a state block owns,
 // factored out of d3d9_device.hpp so the D3DSBT_PIXELSTATE /
@@ -36,6 +38,75 @@ inline constexpr uint32_t kSbcTransformMaskWords = (kSbcMaxTransforms + 63) / 64
 // per-element because layering bugs hinge on stomping
 // ALPHABLENDENABLE / ZENABLE alongside the one render state the app
 // meant to flip.
+// madeira [d3d9-block-constants]: which shader constants one stage of a
+// recorded block holds, one bit per register (wined3d and DXVK keep the same).
+// Before, a block that recorded c0 and c100 also gave back c1..c99, with the
+// values from BeginStateBlock, and one recorded integer gave back every
+// integer and bool. MADEIRA_D3D9_BLOCK_CONSTANTS=0 is that old way.
+// listed is false when nothing was recorded one by one (a predefined block, a
+// seed capture): then every register of the marked range counts.
+struct D3D9RecordedConstants {
+  uint64_t f[4] = {};
+  uint16_t i = 0;
+  uint16_t b = 0;
+  bool listed = false;
+
+  static bool
+  enabled() {
+    static const bool on = [] {
+      const char *value = std::getenv("MADEIRA_D3D9_BLOCK_CONSTANTS");
+      return !(value && value[0] == '0' && !value[1]);
+    }();
+    return on;
+  }
+  void
+  recordF(uint32_t from, uint32_t to) {
+    listed = enabled();
+    for (uint32_t r = from; r < to && r < 256; ++r)
+      f[r / 64] |= uint64_t(1) << (r % 64);
+  }
+  void
+  recordI(uint32_t from, uint32_t count) {
+    listed = enabled();
+    for (uint32_t r = from; r < from + count && r < 16; ++r)
+      i |= uint16_t(1u << r);
+  }
+  void
+  recordB(uint32_t from, uint32_t count) {
+    listed = enabled();
+    for (uint32_t r = from; r < from + count && r < 16; ++r)
+      b |= uint16_t(1u << r);
+  }
+  // Copies the held registers of [lo, hi), neighbours in one go.
+  template <typename T>
+  void
+  copyF(T (*to)[4], const T (*from)[4], uint32_t lo, uint32_t hi) const {
+    for (uint32_t r = lo; r < hi;) {
+      uint32_t end = hi;
+      if (listed) {
+        if (!(f[r / 64] >> (r % 64) & 1)) {
+          ++r;
+          continue;
+        }
+        for (end = r + 1; end < hi && (f[end / 64] >> (end % 64) & 1);)
+          ++end;
+      }
+      std::memcpy(to[r], from[r], size_t(end - r) * sizeof(T) * 4);
+      r = end;
+    }
+  }
+  template <typename I, typename B>
+  void
+  copyIB(I (*to_i)[4], const I (*from_i)[4], B *to_b, const B *from_b) const {
+    for (uint32_t r = 0; r < 16; ++r) {
+      if (!listed || (i >> r & 1))
+        std::memcpy(to_i[r], from_i[r], sizeof(I) * 4);
+      if (!listed || (b >> r & 1))
+        to_b[r] = from_b[r];
+    }
+  }
+};
+
 struct D3D9StateBlockChanges {
   bool render_states[256] = {};
   // One bit per (stage, element), including D3DTSS_CONSTANT at bit 32.
@@ -83,6 +154,8 @@ struct D3D9StateBlockChanges {
   uint16_t vs_const_f_hi = 0;
   uint16_t ps_const_f_lo = 0;
   uint16_t ps_const_f_hi = 0;
+  D3D9RecordedConstants vs_recorded;
+  D3D9RecordedConstants ps_recorded;
   // Per-slot bit, PS samplers 0..15 + VS samplers 16..19. A SetTexture
   // wholly overwrites its snapshot slot, so per-slot bits also keep
   // recorded blocks from pinning every texture bound at Begin time.

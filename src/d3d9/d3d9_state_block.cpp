@@ -230,26 +230,18 @@ MTLD3D9StateBlock::Capture() {
   // F registers are range-gated separately from the I/B bool so a
   // recorded handful of registers stays a handful.
   if (m_changes.vs_const_f_hi > m_changes.vs_const_f_lo) {
-    std::memcpy(
-        m_snapVsConstantsF[m_changes.vs_const_f_lo], m_device->m_vsConstantsF[m_changes.vs_const_f_lo],
-        static_cast<size_t>(m_changes.vs_const_f_hi - m_changes.vs_const_f_lo) * sizeof(float) * 4
-    );
+    m_changes.vs_recorded.copyF(m_snapVsConstantsF, m_device->m_vsConstantsF, m_changes.vs_const_f_lo, m_changes.vs_const_f_hi);
     m_snapVsConstFMax = m_device->m_vsConstFMax;
   }
   if (m_changes.vs_constants) {
-    std::memcpy(m_snapVsConstantsI, m_device->m_vsConstantsI, sizeof(m_snapVsConstantsI));
-    std::memcpy(m_snapVsConstantsB, m_device->m_vsConstantsB, sizeof(m_snapVsConstantsB));
+    m_changes.vs_recorded.copyIB(m_snapVsConstantsI, m_device->m_vsConstantsI, m_snapVsConstantsB, m_device->m_vsConstantsB);
   }
   if (m_changes.ps_const_f_hi > m_changes.ps_const_f_lo) {
-    std::memcpy(
-        m_snapPsConstantsF[m_changes.ps_const_f_lo], m_device->m_psConstantsF[m_changes.ps_const_f_lo],
-        static_cast<size_t>(m_changes.ps_const_f_hi - m_changes.ps_const_f_lo) * sizeof(float) * 4
-    );
+    m_changes.ps_recorded.copyF(m_snapPsConstantsF, m_device->m_psConstantsF, m_changes.ps_const_f_lo, m_changes.ps_const_f_hi);
     m_snapPsConstFMax = m_device->m_psConstFMax;
   }
   if (m_changes.ps_constants) {
-    std::memcpy(m_snapPsConstantsI, m_device->m_psConstantsI, sizeof(m_snapPsConstantsI));
-    std::memcpy(m_snapPsConstantsB, m_device->m_psConstantsB, sizeof(m_snapPsConstantsB));
+    m_changes.ps_recorded.copyIB(m_snapPsConstantsI, m_device->m_psConstantsI, m_snapPsConstantsB, m_device->m_psConstantsB);
   }
   // Com<,false>::operator= AddRefs new target before releasing old.
   // RT/DS excluded (wined3d stateblock doesn't capture framebuffer).
@@ -420,10 +412,7 @@ MTLD3D9StateBlock::Apply() {
     pod_dirty |= dxmt::D9ES_DIRTY_FFP;
   }
   if (m_changes.vs_const_f_hi > m_changes.vs_const_f_lo) {
-    std::memcpy(
-        m_device->m_vsConstantsF[m_changes.vs_const_f_lo], m_snapVsConstantsF[m_changes.vs_const_f_lo],
-        static_cast<size_t>(m_changes.vs_const_f_hi - m_changes.vs_const_f_lo) * sizeof(float) * 4
-    );
+    m_changes.vs_recorded.copyF(m_device->m_vsConstantsF, m_snapVsConstantsF, m_changes.vs_const_f_lo, m_changes.vs_const_f_hi);
     pod_dirty |= dxmt::D9ES_DIRTY_VS_CONST_F;
     // Raise (never lower) the sticky upload-clamp mark: the device's
     // live mark may already cover registers this snapshot doesn't.
@@ -433,15 +422,11 @@ MTLD3D9StateBlock::Apply() {
     }
   }
   if (m_changes.vs_constants) {
-    std::memcpy(m_device->m_vsConstantsI, m_snapVsConstantsI, sizeof(m_snapVsConstantsI));
-    std::memcpy(m_device->m_vsConstantsB, m_snapVsConstantsB, sizeof(m_snapVsConstantsB));
+    m_changes.vs_recorded.copyIB(m_device->m_vsConstantsI, m_snapVsConstantsI, m_device->m_vsConstantsB, m_snapVsConstantsB);
     pod_dirty |= dxmt::D9ES_DIRTY_VS_CONST_I | dxmt::D9ES_DIRTY_VS_CONST_B;
   }
   if (m_changes.ps_const_f_hi > m_changes.ps_const_f_lo) {
-    std::memcpy(
-        m_device->m_psConstantsF[m_changes.ps_const_f_lo], m_snapPsConstantsF[m_changes.ps_const_f_lo],
-        static_cast<size_t>(m_changes.ps_const_f_hi - m_changes.ps_const_f_lo) * sizeof(float) * 4
-    );
+    m_changes.ps_recorded.copyF(m_device->m_psConstantsF, m_snapPsConstantsF, m_changes.ps_const_f_lo, m_changes.ps_const_f_hi);
     pod_dirty |= dxmt::D9ES_DIRTY_PS_CONST_F;
     if (m_snapPsConstFMax > m_device->m_psConstFMax) {
       m_device->m_psConstFMax = m_snapPsConstFMax;
@@ -449,8 +434,7 @@ MTLD3D9StateBlock::Apply() {
     }
   }
   if (m_changes.ps_constants) {
-    std::memcpy(m_device->m_psConstantsI, m_snapPsConstantsI, sizeof(m_snapPsConstantsI));
-    std::memcpy(m_device->m_psConstantsB, m_snapPsConstantsB, sizeof(m_snapPsConstantsB));
+    m_changes.ps_recorded.copyIB(m_device->m_psConstantsI, m_snapPsConstantsI, m_device->m_psConstantsB, m_snapPsConstantsB);
     pod_dirty |= dxmt::D9ES_DIRTY_PS_CONST_I | dxmt::D9ES_DIRTY_PS_CONST_B;
   }
   for (uint32_t i = 0; i < D3D9_MAX_TEXTURE_UNITS; ++i) {

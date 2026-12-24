@@ -17,6 +17,8 @@
  */
 
 #pragma once
+#include "../madeira_shader_fixes.hpp"
+#include <functional>
 #include "llvm/ADT/Optional.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/FMF.h"
@@ -419,6 +421,10 @@ public:
       case 0b10:
       case 0b100:
       case 0b1000:
+        /* madeira [shader-fixes]: Value holds only the components of CombinedMask, close together, so component y of a value read
+         * with .yz is its element 0, not 1 (udiv, imul and the like with two different single-component results). */
+        if (madeira_shader_fixes())
+          return ir.CreateExtractElement(Value, __builtin_popcount(CombinedMask & (Mask - 1)));
         return ir.CreateExtractElement(Value, __builtin_ctz(Mask));
       default:
         break;
@@ -496,6 +502,10 @@ public:
 
   void
   DomainGeneratePrimitives(llvm::Value *WorkloadIndex, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive);
+
+  llvm::Value *AtomicInBounds(
+      const AtomicBufferResourceHandle &Handle, llvm::Value *Index, const std::function<llvm::Value *()> &Atomic
+  );
 
   llvm::Value * CreateGEPInt32WithBoundCheck(BufferResourceHandle &Buffer, llvm::Value* Index);
 

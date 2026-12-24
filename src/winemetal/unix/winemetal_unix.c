@@ -143,7 +143,8 @@ typedef int NTSTATUS;
 /* Madeira, from dttdrv/dxmt 9779897c3d: a call that makes an object returns it
  * retained and drains what Metal autoreleased while making it. The Wine thread
  * that calls in has no autorelease pool, so all of that leaked until the
- * thread ended. MADEIRA_DXMT_CREATE_DRAIN=0 turns the pool off. */
+ * thread ended. The vertex descriptor of a D3D12 pipeline is freed with it.
+ * MADEIRA_DXMT_CREATE_DRAIN=0 turns the pool off. */
 static int
 madeira_create_drain(void) {
   static int on = -1;
@@ -2591,7 +2592,7 @@ CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newRenderPipelineStateVD(void *obj) {
+CREATES(_MTLDevice_newRenderPipelineStateVD)(void *obj) {
   struct unixcall_mtldevice_newrenderpso_vd *params = obj;
   const struct WMTVertexDescriptorInfo *vdi = params->vd.ptr;
   if (wmtr_enabled()) {
@@ -2665,6 +2666,8 @@ _MTLDevice_newRenderPipelineStateVD(void *obj) {
       }
     }
     descriptor.vertexDescriptor = vdesc;
+    if (madeira_create_drain())
+      [vdesc release];   /* madeira [vd-leak]: the property copies it; ours was never freed */
   }
 
   descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
@@ -6430,6 +6433,7 @@ struct DXSO_SHADER_PSO_PIXEL_SHADER_DATA32 {
   uint32_t flat_shading;
   uint32_t emit_sample_mask;
   uint32_t unorm_output_reg_mask;
+  uint32_t missing_input_mask;
 };
 
 struct DXSO_SHADER_PS_SAMPLER_LAYOUT_DATA32 {
@@ -6529,6 +6533,7 @@ dxso_compilation_argument32_convert(
       data->flat_shading = src->flat_shading;
       data->emit_sample_mask = src->emit_sample_mask;
       data->unorm_output_reg_mask = src->unorm_output_reg_mask;
+      data->missing_input_mask = src->missing_input_mask;
       break;
     }
     case DXSO_SHADER_PS_SAMPLER_LAYOUT: {
@@ -6847,6 +6852,19 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
 }
 #endif
 
+/* madeira [edr-defaults]: on iOS the two display queries below left most of their answer unwritten, so the
+ * presenter scaled a PQ (HDR10) picture by whatever was on the stack and DXGI and NVAPI reported random display
+ * primaries. On by default: an sRGB (BT.709, D65) display with no headroom is reported. 0: as before. */
+static int
+madeira_edr_defaults(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_DXMT_EDR_DEFAULTS");
+    on = (e && *e == '0') ? 0 : 1;
+  }
+  return on;
+}
+
 static NTSTATUS
 _WMTGetDisplayDescription(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
@@ -6856,6 +6874,16 @@ _WMTGetDisplayDescription(void *obj) {
   desc_out->maximum_edr_color_component_value = 1.0;
   desc_out->maximum_reference_edr_color_component_value = 0.0;
   desc_out->maximum_potential_edr_color_component_value = 1.0;
+  if (madeira_edr_defaults()) {
+    desc_out->red_primaries[0] = 0.64f;
+    desc_out->red_primaries[1] = 0.33f;
+    desc_out->green_primaries[0] = 0.30f;
+    desc_out->green_primaries[1] = 0.60f;
+    desc_out->blue_primaries[0] = 0.15f;
+    desc_out->blue_primaries[1] = 0.06f;
+    desc_out->white_points[0] = 0.3127f;
+    desc_out->white_points[1] = 0.3290f;
+  }
 #else
   CGDirectDisplayID display_id = params->handle;
   ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
@@ -7021,6 +7049,11 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
     ios_frame_game_tick();
 
   params->version = 0;
+  if (madeira_edr_defaults()) {
+    params->colorspace = WMTColorSpaceSRGB;
+    params->edr_value.maximum_edr_color_component_value = 1.0;
+    params->edr_value.maximum_potential_edr_color_component_value = 1.0;
+  }
 #if TARGET_OS_IOS
   (void)layer;
   return STATUS_SUCCESS;

@@ -4,6 +4,7 @@
 #include "d3d9_device.hpp"
 #include "d3d9_point_size.hpp"
 #include "d3d9_ps_variant_key.hpp"
+#include "madeira_d3d9_varyings.hpp"
 #include "dxmt_shader_cache.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
@@ -232,7 +233,7 @@ log_shader_dump(
 // the three codegen changes that needed it, and the failure is silent and
 // durable, because the cache is keyed by executable and outlives the build that
 // wrote it.
-static constexpr uint32_t kD9ShaderCacheEpoch = 11;
+static constexpr uint32_t kD9ShaderCacheEpoch = 12; // 12: madeira [d3d9-varyings]
 
 static bool
 hash_dxso_args(Sha1HashState &h, const DXSO_SHADER_COMPILATION_ARGUMENT_DATA *args) {
@@ -276,6 +277,10 @@ hash_dxso_args(Sha1HashState &h, const DXSO_SHADER_COMPILATION_ARGUMENT_DATA *ar
       // The 8-bit-unorm snap mask changes the color store (rint round-to-even),
       // so it keys the disk digest exactly as it keys the in-memory variant.
       h.update(d->unorm_output_reg_mask);
+      // madeira [d3d9-varyings]: the inputs that read zero for want of a
+      // vertex output. Only present when set, so other entries keep their key.
+      if (d->missing_input_mask)
+        h.update(uint64_t(d->missing_input_mask) | (1ull << 32));
       node = d->next;
       break;
     }
@@ -372,6 +377,9 @@ compile_dxso_to_function(
     hs.update(static_cast<uint32_t>(0x64397378u)); /* domain tag "d9sx" */
     hs.update(kD9ShaderCacheEpoch);
     hs.update(DXMT_VERSION, std::strlen(DXMT_VERSION));
+    // madeira [d3d9-varyings]: shaders made with the switch off are not the same shaders.
+    if (!madeira_d3d9_varyings())
+      hs.update(static_cast<uint32_t>(0x6e6f7672u)); /* "novr" */
     hs.update(byte_code, dwordCount * sizeof(DWORD));
     cache_key.first = hs.final();
     Sha1HashState hv;
@@ -617,6 +625,7 @@ struct D3D9PsVariant {
   bool flat_shading;
   bool emit_sample_mask;
   uint32_t unorm_snap_mask;
+  uint32_t missing_input_mask;
 };
 struct D3D9FfpVsVariant {
   MTLD3D9Device *device;
@@ -787,7 +796,8 @@ D3D9FunctionCompileTask::compile(D3D9PsVariant &v) {
   // PS shape for the common case.
   DXSO_SHADER_COMPILATION_ARGUMENT_DATA *head;
   bool emit_alpha = v.alpha_test_func != D3DCMP_ALWAYS;
-  if (emit_alpha || v.dual_source || v.flat_shading || v.emit_sample_mask || v.unorm_snap_mask) {
+  if (emit_alpha || v.dual_source || v.flat_shading || v.emit_sample_mask || v.unorm_snap_mask ||
+      v.missing_input_mask) {
     alpha_arg.next = &samp_arg;
     alpha_arg.type = DXSO_SHADER_PSO_PIXEL_SHADER;
     alpha_arg.alpha_test_func = v.alpha_test_func;
@@ -795,6 +805,7 @@ D3D9FunctionCompileTask::compile(D3D9PsVariant &v) {
     alpha_arg.flat_shading = v.flat_shading ? 1u : 0u;
     alpha_arg.emit_sample_mask = v.emit_sample_mask ? 1u : 0u;
     alpha_arg.unorm_output_reg_mask = v.unorm_snap_mask;
+    alpha_arg.missing_input_mask = v.missing_input_mask;
     head = reinterpret_cast<DXSO_SHADER_COMPILATION_ARGUMENT_DATA *>(&alpha_arg);
   } else {
     head = reinterpret_cast<DXSO_SHADER_COMPILATION_ARGUMENT_DATA *>(&samp_arg);
@@ -1197,7 +1208,7 @@ MTLD3D9PixelShaderModule::decRef() {
 D3D9CompiledFunction *
 MTLD3D9PixelShaderModule::getVariantTask(
     uint32_t alpha_test_func, const uint8_t samp_kinds[16], bool point_sprite, int fog_mode, bool fog_coord_w,
-    bool dual_source, bool flat_shading, bool emit_sample_mask, uint32_t unorm_snap_mask
+    bool dual_source, bool flat_shading, bool emit_sample_mask, uint32_t unorm_snap_mask, uint32_t missing_input_mask
 ) {
   // The compiler's binding pre-scan and this metadata mask use the same
   // dxso_opcode_samples/dxso_sampling_slot helpers (including SM1 implicit
@@ -1227,7 +1238,7 @@ MTLD3D9PixelShaderModule::getVariantTask(
   // short-circuits here; the pipeline builder treats null as a hard mismatch.
   uint64_t key = programmable_ps_variant_key(
       alpha_test_func, samp_kinds, point_sprite, fog_mode, fog_coord_w, dual_source, flat_shading, emit_sample_mask,
-      unorm_snap_mask
+      unorm_snap_mask, missing_input_mask
   );
   if (auto it = m_variantCache.find(key); it != m_variantCache.end()) {
     // Full-key verify (same discipline as the bytecode module cache): confirm
@@ -1239,7 +1250,7 @@ MTLD3D9PixelShaderModule::getVariantTask(
         std::memcmp(v->samp_kinds, samp_kinds, sizeof(v->samp_kinds)) == 0 && v->point_sprite == point_sprite &&
         v->fog_mode == fog_mode && v->fog_coord_w == fog_coord_w && v->dual_source == dual_source &&
         v->flat_shading == flat_shading && v->emit_sample_mask == emit_sample_mask &&
-        v->unorm_snap_mask == unorm_snap_mask)
+        v->unorm_snap_mask == unorm_snap_mask && v->missing_input_mask == missing_input_mask)
       return it->second.get();
     // Verified 64-bit collision: fall through to a fresh (uncached) compile.
   }
@@ -1259,6 +1270,7 @@ MTLD3D9PixelShaderModule::getVariantTask(
   input.flat_shading = flat_shading;
   input.emit_sample_mask = emit_sample_mask;
   input.unorm_snap_mask = unorm_snap_mask;
+  input.missing_input_mask = missing_input_mask;
   auto task = std::make_unique<D3D9FunctionCompileTask>(std::move(input));
   auto *raw = task.get();
   // See the VS module path: pin a collision loser for module lifetime rather

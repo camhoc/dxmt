@@ -169,7 +169,7 @@ public:
   D3D9CompiledFunction *getVariantTask(
       uint32_t alpha_test_func, const uint8_t samp_kinds[16], bool point_sprite, int fog_mode = -1,
       bool fog_coord_w = false, bool dual_source = false, bool flat_shading = false, bool emit_sample_mask = false,
-      uint32_t unorm_snap_mask = 0
+      uint32_t unorm_snap_mask = 0, uint32_t missing_input_mask = 0
   );
 
 private:
@@ -278,11 +278,11 @@ public:
   getVariantTask(
       uint32_t alpha_test_func, const uint8_t samp_kinds[16], bool point_sprite, int fog_mode = -1,
       bool fog_coord_w = false, bool dual_source = false, bool flat_shading = false, bool emit_sample_mask = false,
-      uint32_t unorm_snap_mask = 0
+      uint32_t unorm_snap_mask = 0, uint32_t missing_input_mask = 0
   ) {
     return m_module->getVariantTask(
         alpha_test_func, samp_kinds, point_sprite, fog_mode, fog_coord_w, dual_source, flat_shading, emit_sample_mask,
-        unorm_snap_mask
+        unorm_snap_mask, missing_input_mask
     );
   }
 

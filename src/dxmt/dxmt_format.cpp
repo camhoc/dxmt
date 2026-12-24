@@ -474,6 +474,15 @@ DepthStencilPlanarFlags(WMTPixelFormat format) {
   }
 }
 
+/* madeira [ds-staging]: D24_UNORM_S8_UINT and D32_FLOAT_S8X24_UINT have a CPU layout, the one of their typeless formats, so
+ * a STAGING texture can have them (reading the depth buffer back). env.MADEIRA_DXMT_DS_STAGING = 0: creating one fails,
+ * as before. */
+static bool
+DepthStencilStaging() {
+  static const bool on = env::getEnvVar("MADEIRA_DXMT_DS_STAGING") != "0";
+  return on;
+}
+
 int32_t
 MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &description) {
   description.PixelFormat = WMTPixelFormatInvalid;
@@ -604,6 +613,10 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
     description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER;
     description.PlanarCount = 2;
+    if (DepthStencilStaging()) {
+      description.Flag |= MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL;
+      description.BytesPerTexel = 8;
+    }
     break;
   }
   case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: {
@@ -759,6 +772,10 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER | MTL_DXGI_FORMAT_EMULATED_D24;
     description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
     description.PlanarCount = 2;
+    if (DepthStencilStaging()) {
+      description.Flag |= MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL;
+      description.BytesPerTexel = 4;
+    }
     break;
   }
   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: {

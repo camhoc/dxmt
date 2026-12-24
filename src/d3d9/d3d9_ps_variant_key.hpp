@@ -89,6 +89,9 @@ programmable_ps_variant_key(
     // shader used on both an 8-bit-unorm and a float RT must fork one metallib
     // per mask. Unlike the alpha ref / bump-env below it is not a runtime tail.
     uint32_t unorm_snap_mask,
+    // madeira [d3d9-varyings]: the inputs the paired vertex function does not
+    // produce. 0 for nearly every pair, and then the key is the old one.
+    uint32_t missing_input_mask,
     // Accepted only to make the de-specialisation explicit and regression-
     // proof: the alpha ref and the bump-env matrix / luminance scale +
     // offset ride the shared PS uniform tail and must never enter the key.
@@ -110,6 +113,8 @@ programmable_ps_variant_key(
   mix(flat_shading ? 3u : 2u);
   mix(emit_sample_mask ? 1u : 0u);
   mix(unorm_snap_mask);
+  if (missing_input_mask)
+    mix(uint64_t(missing_input_mask) | (1ull << 32));
   return key;
 }
 

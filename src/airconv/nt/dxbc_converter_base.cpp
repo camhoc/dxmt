@@ -687,6 +687,22 @@ Converter::StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value 
 
   auto Handle = res.output.ptr_int4;
   auto TyHandle = GetArrayType(Handle);
+  /* madeira [shader-fixes]: the output is an array of control points, each an array of registers, as the plain store above has it.
+   * One flat index named another control point (or none), and the whole control point's type was stored through. */
+  if (madeira_shader_fixes()) {
+    auto RegId = LoadOperandIndex(DstOp.regindex);
+    if ((DstOp._.mask & kMaskAll) == kMaskAll) {
+      auto Ptr = ir.CreateInBoundsGEP(TyHandle, Handle, {ir.getInt32(0), res.thread_id_in_patch, RegId});
+      ir.CreateStore(VectorSplat(4, ValueInt), Ptr);
+      return;
+    }
+    for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
+      auto Ptr =
+          ir.CreateInBoundsGEP(TyHandle, Handle, {ir.getInt32(0), res.thread_id_in_patch, RegId, ir.getInt32(DstComp)});
+      ir.CreateStore(ExtractElement(ValueInt, SrcComp), Ptr);
+    }
+    return;
+  }
   auto Index = ir.CreateAdd(
       ir.CreateMul(res.thread_id_in_patch, ir.getInt32(res.output_element_count)), LoadOperandIndex(DstOp.regindex)
   );
@@ -1280,6 +1296,22 @@ Converter::operator()(const InstIntegerBinaryOpWithTwoDst &bin) {
     break;
   }
   case IntegerBinaryOpWithTwoDst::UDiv:
+    /* madeira [shader-fixes]: D3D defines x / 0 and x % 0 as all ones. LLVM calls the division itself undefined and drops the
+     * check that follows it, so divide by something else there. */
+    if (madeira_shader_fixes()) {
+      auto DivideOrOnes = [&](llvm::Value *Num, llvm::Value *Den, bool Rem) {
+        auto Zero = ir.CreateIsNull(Den);
+        auto Safe = ir.CreateSelect(Zero, ConstantInt::get(Den->getType(), 1), Den);
+        return ir.CreateSelect(
+            Zero, ConstantInt::getAllOnesValue(Den->getType()), Rem ? ir.CreateURem(Num, Safe) : ir.CreateUDiv(Num, Safe)
+        );
+      };
+      if (!IsNull(bin.dst_hi))
+        StoreOperand(bin.dst_hi, DivideOrOnes(Src0Hi, Src1Hi, false));
+      if (!IsNull(bin.dst_low))
+        StoreOperand(bin.dst_low, DivideOrOnes(Src0Lo, Src1Lo, true));
+      break;
+    }
     if (!IsNull(bin.dst_hi))
       StoreOperand(
           bin.dst_hi,
@@ -1570,10 +1602,15 @@ Converter::operator()(const InstStoreUAVTyped &store) {
     return;
   llvm::Value *Address = nullptr;
   llvm::Value *ArrayIndex = nullptr;
+  llvm::Value *OOB = nullptr;
 
   switch (Tex->Logical) {
   case Texture::texture_buffer:
     Address = LoadOperand(store.src_address, kMaskComponentX);
+    /* madeira [shader-fixes]: a store past the end of the view is dropped, as loads past it read 0 (upstream DXMT a49a0c8);
+     * it wrote into whatever follows the view in its buffer. */
+    if (madeira_shader_fixes())
+      OOB = ir.CreateICmpUGE(Address, DecodeTextureBufferElement(Tex->Metadata));
     Address = ir.CreateAdd(Address, DecodeTextureBufferOffset(Tex->Metadata));
     break;
   case Texture::texture1d:
@@ -1600,6 +1637,9 @@ Converter::operator()(const InstStoreUAVTyped &store) {
   }
 
   auto Value = LoadOperand(store.src, kMaskAll);
+
+  if (OOB)
+    Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
 
   llvm::Value *NoLOD = nullptr;
   llvm::Value *InBounds = TextureAccessInBounds(air, ir, *Tex, Address, ArrayIndex, NoLOD);
@@ -2480,6 +2520,31 @@ Converter::LoadAtomicOpAddress(const AtomicBufferResourceHandle &Handle, const S
   return ir.CreateLShr(Address1D, 2);
 }
 
+/* madeira [shader-fixes]: an atomic on a raw or structured UAV outside the view does nothing and returns 0 in D3D. It had no check,
+ * unlike the loads and stores of the same views, and changed memory of other resources in the buffer (or beyond it). */
+llvm::Value *
+Converter::AtomicInBounds(
+    const AtomicBufferResourceHandle &Handle, llvm::Value *Index, const std::function<llvm::Value *()> &Atomic
+) {
+  if (!Handle.Metadata || !madeira_shader_fixes())
+    return Atomic();
+  auto Fn = ir.GetInsertBlock()->getParent();
+  auto Entry = ir.GetInsertBlock();
+  auto InBounds = llvm::BasicBlock::Create(air.getContext(), "atomic_in_bounds", Fn);
+  auto Done = llvm::BasicBlock::Create(air.getContext(), "atomic_done", Fn);
+  ir.CreateCondBr(
+      ir.CreateICmpULT(Index, ir.CreateLShr(DecodeRawBufferByteLength(Handle.Metadata), 2)), InBounds, Done
+  );
+  ir.SetInsertPoint(InBounds);
+  auto Value = Atomic();
+  ir.CreateBr(Done);
+  ir.SetInsertPoint(Done);
+  auto Result = ir.CreatePHI(Value->getType(), 2);
+  Result->addIncoming(llvm::Constant::getNullValue(Value->getType()), Entry);
+  Result->addIncoming(Value, InBounds);
+  return Result;
+}
+
 void
 Converter::operator()(const InstAtomicBinOp &atomic) {
   using namespace llvm;
@@ -2522,7 +2587,10 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
   if (Buf) {
     auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
     auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
-    auto Value = air.CreateAtomicRMW(Op, Ptr, LoadOperand(atomic.src, kMaskComponentX));
+    auto Src = LoadOperand(atomic.src, kMaskComponentX);
+    auto Value = AtomicInBounds(Buf.getValue(), IntPtrOffset, [&]() -> llvm::Value * {
+      return air.CreateAtomicRMW(Op, Ptr, Src);
+    });
     StoreOperand(atomic.dst_original, Value);
     return;
   }
@@ -2581,11 +2649,14 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
   if (Buf) {
     auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
     auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
-    auto Value = ir.CreateAtomicCmpXchg(
-        Ptr, LoadOperand(atomic.src0, kMaskComponentX), LoadOperand(atomic.src1, kMaskComponentX), {},
-        AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
-    );
-    StoreOperand(atomic.dst, ir.CreateExtractValue(Value, 0));
+    auto Cmp = LoadOperand(atomic.src0, kMaskComponentX);
+    auto New = LoadOperand(atomic.src1, kMaskComponentX);
+    auto Value = AtomicInBounds(Buf.getValue(), IntPtrOffset, [&]() -> llvm::Value * {
+      return ir.CreateExtractValue(
+          ir.CreateAtomicCmpXchg(Ptr, Cmp, New, {}, AtomicOrdering::Monotonic, AtomicOrdering::Monotonic), 0
+      );
+    });
+    StoreOperand(atomic.dst, Value);
     return;
   }
 
@@ -2594,10 +2665,13 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
   if (Tex) {
     llvm::Value *Address = nullptr;
     llvm::Value *ArrayIndex = nullptr;
+    llvm::Value *OOB = nullptr;
 
     switch (Tex->Logical) {
     case Texture::texture_buffer:
       Address = LoadOperand(atomic.dst_address, kMaskComponentX);
+      if (madeira_shader_fixes()) // as InstAtomicBinOp
+        OOB = ir.CreateICmpUGE(Address, DecodeTextureBufferElement(Tex->Metadata));
       Address = ir.CreateAdd(Address, DecodeTextureBufferOffset(Tex->Metadata));
       break;
     case Texture::texture1d:
@@ -2622,6 +2696,8 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
     default:
       return;
     }
+    if (OOB)
+      Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
     auto [Value, Flag_DISCARDED] = air.CreateAtomicCmpXchg(
         Tex->Texture, Tex->Handle, Address, LoadOperand(atomic.src0, kMaskAll), LoadOperand(atomic.src1, kMaskAll),
         ArrayIndex

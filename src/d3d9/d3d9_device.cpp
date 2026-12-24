@@ -44,6 +44,7 @@
 #include "dxmt_format.hpp"
 #include "dxmt_resource_initializer.hpp"
 #include "dxso_header.hpp"
+#include "madeira_d3d9_varyings.hpp"
 #include "log/log.hpp"
 #include "wsi_platform.hpp"
 #include "wsi_window.hpp"
@@ -1188,7 +1189,11 @@ MTLD3D9Device::drainPendingClear() {
   // one Clear encoder per bound colour target; each folds into the next
   // matching Render's loadAction.
   if (pc.color_valid) {
-    const bool srgb_write_pass = m_renderStates[D3DRS_SRGBWRITEENABLE] != 0;
+    // madeira [d3d9-clear-srgb]: the state Clear was called with, not the one a
+    // later SetRenderState left (DXVK and the partial clear below read it in
+    // Clear). MADEIRA_D3D9_CLEAR_SRGB=0 is the old way.
+    static const bool clear_srgb = env::getEnvVar("MADEIRA_D3D9_CLEAR_SRGB") != "0";
+    const bool srgb_write_pass = clear_srgb ? pc.srgb_write : m_renderStates[D3DRS_SRGBWRITEENABLE] != 0;
     for (unsigned i = 0; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; ++i) {
       MTLD3D9Surface *rt = m_renderTargets[i].ptr();
       if (!rt || IsNullFormat(rt->desc().Format))
@@ -6542,6 +6547,7 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
     if (Flags & D3DCLEAR_TARGET) {
       // Decode D3DCOLOR (0xAARRGGBB). DXVK DecodeD3DCOLOR same shape.
       m_pendingClear.color_valid = true;
+      m_pendingClear.srgb_write = m_renderStates[D3DRS_SRGBWRITEENABLE] != 0;
       m_pendingClear.color[0] = ((Color >> 16) & 0xFF) / 255.0;
       m_pendingClear.color[1] = ((Color >> 8) & 0xFF) / 255.0;
       m_pendingClear.color[2] = (Color & 0xFF) / 255.0;
@@ -10196,7 +10202,11 @@ MTLD3D9Device::ResolveClusterState(
                )
              : ps->getVariantTask(
                    alpha_test ? alpha_func : D3DCMP_ALWAYS, ps_samp_kinds, point_sprite, fog_mode, fog_coord_w,
-                   dual_source, rs[D3DRS_SHADEMODE] == D3DSHADE_FLAT, emit_sample_mask, unorm_snap_mask
+                   dual_source, rs[D3DRS_SHADEMODE] == D3DSHADE_FLAT, emit_sample_mask, unorm_snap_mask,
+                   // madeira [d3d9-varyings]
+                   dxso_missing_ps_inputs(
+                       ps->metadata(), ffp_vs ? nullptr : &vs->metadata(), res.resolved_position_transformed
+                   )
                );
   // Every render-pass attachment + the pipeline must share one sample count.
   // A bound DS whose sample count disagrees with the color target (an app
@@ -12288,6 +12298,7 @@ MTLD3D9Device::SetVertexShaderConstantF(UINT StartRegister, const float *pConsta
       auto &changes = m_recordingBlock->m_changes;
       const uint16_t rec_lo = static_cast<uint16_t>(StartRegister);
       const uint16_t rec_hi = static_cast<uint16_t>(hot_end);
+      changes.vs_recorded.recordF(rec_lo, rec_hi);
       if (changes.vs_const_f_hi <= changes.vs_const_f_lo) {
         changes.vs_const_f_lo = rec_lo;
         changes.vs_const_f_hi = rec_hi;
@@ -12382,6 +12393,7 @@ MTLD3D9Device::SetVertexShaderConstantI(UINT StartRegister, const int *pConstant
   if (m_inStateBlockRecord) {
     std::memcpy(&m_recordingBlock->m_snapVsConstantsI[StartRegister][0], pConstantData, bytes);
     m_recordingBlock->m_changes.vs_constants = true;
+    m_recordingBlock->m_changes.vs_recorded.recordI(StartRegister, Vector4iCount);
     return D3D_OK;
   }
   if (std::memcmp(&m_vsConstantsI[StartRegister][0], pConstantData, bytes) == 0)
@@ -12423,6 +12435,7 @@ MTLD3D9Device::SetVertexShaderConstantB(UINT StartRegister, const BOOL *pConstan
     for (UINT i = 0; i < BoolCount; ++i)
       m_recordingBlock->m_snapVsConstantsB[StartRegister + i] = pConstantData[i] ? TRUE : FALSE;
     m_recordingBlock->m_changes.vs_constants = true;
+    m_recordingBlock->m_changes.vs_recorded.recordB(StartRegister, BoolCount);
     return D3D_OK;
   }
   // Unchanged-value short-circuit: normalise on the stack so we can
@@ -12712,6 +12725,7 @@ MTLD3D9Device::SetPixelShaderConstantF(UINT StartRegister, const float *pConstan
     auto &changes = m_recordingBlock->m_changes;
     const uint16_t rec_lo = static_cast<uint16_t>(StartRegister);
     const uint16_t rec_hi = static_cast<uint16_t>(StartRegister + Vector4fCount);
+    changes.ps_recorded.recordF(rec_lo, rec_hi);
     if (changes.ps_const_f_hi <= changes.ps_const_f_lo) {
       changes.ps_const_f_lo = rec_lo;
       changes.ps_const_f_hi = rec_hi;
@@ -12770,6 +12784,7 @@ MTLD3D9Device::SetPixelShaderConstantI(UINT StartRegister, const int *pConstantD
   if (m_inStateBlockRecord) {
     std::memcpy(&m_recordingBlock->m_snapPsConstantsI[StartRegister][0], pConstantData, bytes);
     m_recordingBlock->m_changes.ps_constants = true;
+    m_recordingBlock->m_changes.ps_recorded.recordI(StartRegister, Vector4iCount);
     return D3D_OK;
   }
   if (std::memcmp(&m_psConstantsI[StartRegister][0], pConstantData, bytes) == 0)
@@ -12811,6 +12826,7 @@ MTLD3D9Device::SetPixelShaderConstantB(UINT StartRegister, const BOOL *pConstant
     for (UINT i = 0; i < BoolCount; ++i)
       m_recordingBlock->m_snapPsConstantsB[StartRegister + i] = pConstantData[i] ? TRUE : FALSE;
     m_recordingBlock->m_changes.ps_constants = true;
+    m_recordingBlock->m_changes.ps_recorded.recordB(StartRegister, BoolCount);
     return D3D_OK;
   }
   bool any_change = false;

@@ -25,6 +25,7 @@
 #include <deque>   /* ml1256 */
 #include <string>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include "d3d11_annotation.hpp"
 #include "util_env.hpp"   /* nil-pso-skip */
@@ -529,6 +530,17 @@ public:
     SrcBox.bottom = std::min(SrcBox.bottom, Src.Height);
     SrcBox.back = std::min(SrcBox.back, Src.Depth);
 
+    /* madeira [bc-copy-clamp]: Direct3D measures a block-compressed copy in whole 4x4 blocks, so a box may reach past the edge
+     * of a level that is not a multiple of 4 (a 4x4 block into the 2x2 or 1x1 level). Metal wants the texels that exist.
+     * env.MADEIRA_DXMT_BC_COPY_CLAMP = 0: such a copy is dropped, as before. */
+    static const bool bc_copy_clamp = env::getEnvVar("MADEIRA_DXMT_BC_COPY_CLAMP") != "0";
+    if (bc_copy_clamp && (DstFormat.Flag & MTL_DXGI_FORMAT_BC) && (SrcFormat.Flag & MTL_DXGI_FORMAT_BC)) {
+      if (DstX + SrcBox.right - SrcBox.left <= align(Dst.Width, 4u))
+        SrcBox.right = std::min(SrcBox.right, SrcBox.left + Dst.Width - DstX);
+      if (DstY + SrcBox.bottom - SrcBox.top <= align(Dst.Height, 4u))
+        SrcBox.bottom = std::min(SrcBox.bottom, SrcBox.top + Dst.Height - DstY);
+    }
+
     if ((DstFormat.Flag & MTL_DXGI_FORMAT_BC) == (SrcFormat.Flag & MTL_DXGI_FORMAT_BC)) {
       // Discard, if the copy overflow
       if ((DstX + SrcBox.right - SrcBox.left) > Dst.Width)
@@ -567,6 +579,9 @@ public:
       DstFormat(Dst_.FormatDescription) {
 
     if (DstFormat.PixelFormat == WMTPixelFormatInvalid || DstFormat.BytesPerTexel == 0)
+      return;
+    // madeira [ds-staging]: a depth-stencil format still takes no update from the CPU
+    if ((DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) && !(DstFormat.Flag & MTL_DXGI_FORMAT_TYPELESS))
       return;
 
     switch (Dst_.Dimension) {
@@ -971,9 +986,20 @@ public:
     ClearRenderTargetView(static_cast<D3D11RenderTargetView *>(pRenderTargetView), ColorRGBA);
   }
 
+  /* madeira [null-view-clear]: a clear of a null view does nothing, as ClearRenderTargetView above; it was read through.
+   * env.MADEIRA_DXMT_NULL_VIEW_CLEAR = 0: as before. */
+  static bool
+  NullViewClearSkip() {
+    static const bool on = env::getEnvVar("MADEIRA_DXMT_NULL_VIEW_CLEAR") != "0";
+    return on;
+  }
+
   void
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewUint(ID3D11UnorderedAccessView *pUnorderedAccessView, const UINT Values[4]) override {
+    if (!pUnorderedAccessView && NullViewClearSkip())
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearUnorderedAccessViewUint(static_cast<D3D11UnorderedAccessView *>(pUnorderedAccessView), Values);
@@ -1044,6 +1070,9 @@ public:
   void
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewFloat(ID3D11UnorderedAccessView *pUnorderedAccessView, const FLOAT Values[4]) override {
+    if (!pUnorderedAccessView && NullViewClearSkip())
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearUnorderedAccessViewFloat(static_cast<D3D11UnorderedAccessView *>(pUnorderedAccessView), Values);
@@ -1101,6 +1130,9 @@ public:
   STDMETHODCALLTYPE
   ClearDepthStencilView(ID3D11DepthStencilView *pDepthStencilView, UINT ClearFlags, FLOAT Depth, UINT8 Stencil)
       override {
+    if (!pDepthStencilView && NullViewClearSkip())
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearDepthStencilView(static_cast<D3D11DepthStencilView*>(pDepthStencilView), ClearFlags, Depth, Stencil);
@@ -3627,6 +3659,19 @@ public:
       state_.Rasterizer.viewports[i] = pViewports[i];
     }
     dirty_state.set(DirtyState::Viewport);
+    if (unlikely(uav_only_width_) && UAVOnlySizeFix()) {
+      uint32_t width, height;
+      GetUAVOnlySize(width, height);
+      if (width > uav_only_width_ || height > uav_only_height_) {
+        // the pass is too small for these viewports: the next draw starts another one
+        uav_only_width_ = uav_only_height_ = 0;
+        if (cmdbuf_state == CommandBufferState::RenderEncoderActive ||
+            cmdbuf_state == CommandBufferState::RenderPipelineReady ||
+            cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
+            cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
+          InvalidateCurrentPass(true);
+      }
+    }
     IMTLD3D11RasterizerState *current_rs =
         state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
     if (!current_rs->IsScissorEnabled()) {
@@ -4014,6 +4059,10 @@ public:
       if ((pFirstConstant[i] | pNumConstants[i]) % 16 || pNumConstants[i] > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT)
         return;
 
+    // madeira [cb-full-range]: a call without a range binds the whole buffer, also when the same buffer is in the slot with
+    // a range from *SetConstantBuffers1. env.MADEIRA_DXMT_CB_FULL_RANGE = 0: the old range stays, as before.
+    static const bool cb_full_range = env::getEnvVar("MADEIRA_DXMT_CB_FULL_RANGE") != "0";
+
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
@@ -4037,8 +4086,20 @@ public:
             ShaderStage.ConstantBuffers.set_dirty(slot);
             entry.NumConstants = pNumConstants[slot - StartSlot];
           }
+          if (pFirstConstant) {
+            entry.Ranged = true;
+          } else if (entry.Ranged && cb_full_range) {
+            D3D11_BUFFER_DESC desc;
+            pConstantBuffer->GetDesc(&desc);
+            entry.Ranged = false;
+            entry.FirstConstant = 0;
+            entry.NumConstants = desc.ByteWidth >> 4;
+            ShaderStage.ConstantBuffers.set_dirty(slot);
+            EmitST([=](ArgumentEncodingContext &enc) mutable { enc.bindConstantBufferOffset<Stage>(slot, 0); });
+          }
           continue;
         }
+        entry.Ranged = pFirstConstant != nullptr;
         entry.FirstConstant = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;
         if (pNumConstants) {
           entry.NumConstants = pNumConstants[slot - StartSlot];
@@ -4390,6 +4451,15 @@ public:
 
 #pragma region CopyResource
 
+  /* madeira [bc-staging-copy]: a STAGING texture in a block-compressed format holds rows of 4x4 blocks, so a place in it is
+   * counted in blocks. A copy into one at another place than 0,0 landed four times too far, past the end of the memory, and
+   * a copy between two was not done. env.MADEIRA_DXMT_BC_STAGING_COPY = 0: as before. */
+  static uint32_t
+  BCStagingBlock(const MTL_DXGI_FORMAT_DESC &format) {
+    static const bool on = env::getEnvVar("MADEIRA_DXMT_BC_STAGING_COPY") != "0";
+    return on && (format.Flag & MTL_DXGI_FORMAT_BC) ? 4 : 1;
+  }
+
   void
   CopyBuffer(
       ID3D11Buffer *pDstResource, uint32_t DstSubresource, uint32_t DstX, uint32_t DstY, uint32_t DstZ,
@@ -4600,21 +4670,22 @@ public:
                 cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto [src, src_sub_offset] = enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
           auto [dst, dst_sub_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
-          if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
+          const uint32_t block = BCStagingBlock(cmd.SrcFormat);
+          if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC && block == 1) {
             ERR("copy between staging BC texture");
             return;
           }
           for (unsigned offset_z = 0; offset_z < cmd.SrcSize.depth; offset_z++) {
-            for (unsigned offset_y = 0; offset_y < cmd.SrcSize.height; offset_y++) {
+            for (unsigned offset_y = 0; offset_y < (cmd.SrcSize.height + block - 1) / block; offset_y++) {
               auto src_offset = (cmd.SrcOrigin.z + offset_z) * src_->bytesPerImage +
-                                (cmd.SrcOrigin.y + offset_y) * src_->bytesPerRow +
-                                cmd.SrcOrigin.x * cmd.SrcFormat.BytesPerTexel;
+                                (cmd.SrcOrigin.y / block + offset_y) * src_->bytesPerRow +
+                                cmd.SrcOrigin.x / block * cmd.SrcFormat.BytesPerTexel;
               auto dst_offset = (cmd.DstOrigin.z + offset_z) * dst_->bytesPerImage +
-                                (cmd.DstOrigin.y + offset_y) * dst_->bytesPerRow +
-                                cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
+                                (cmd.DstOrigin.y / block + offset_y) * dst_->bytesPerRow +
+                                cmd.DstOrigin.x / block * cmd.DstFormat.BytesPerTexel;
               auto &cmdcp = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
               cmdcp.type = WMTBlitCommandCopyFromBufferToBuffer;
-              cmdcp.copy_length = cmd.SrcSize.width * cmd.DstFormat.BytesPerTexel;
+              cmdcp.copy_length = (cmd.SrcSize.width + block - 1) / block * cmd.DstFormat.BytesPerTexel;
               cmdcp.src = src->buffer();
               cmdcp.src_offset = src_sub_offset + src_offset;
               cmdcp.dst = dst->buffer();
@@ -4647,8 +4718,9 @@ public:
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
-          auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + cmd.DstOrigin.y * dst_->bytesPerRow +
-                        cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
+          const uint32_t block = BCStagingBlock(cmd.DstFormat);
+          auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + cmd.DstOrigin.y / block * dst_->bytesPerRow +
+                        cmd.DstOrigin.x / block * cmd.DstFormat.BytesPerTexel;
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
           cmd_cpbuf.src = src;
@@ -5422,6 +5494,32 @@ public:
     });
   }
 
+  /* madeira [uav-only-size]: a pass with only UAVs bound has no texture to take its size from. It must reach the far edge of
+   * every viewport, and a pass that is open must end when a viewport no longer fits.
+   * env.MADEIRA_DXMT_UAV_ONLY_SIZE = 0: the first viewport's width and height at the start of the pass, as before. */
+  uint32_t uav_only_width_ = 0;
+  uint32_t uav_only_height_ = 0;
+
+  static bool
+  UAVOnlySizeFix() {
+    static const bool on = env::getEnvVar("MADEIRA_DXMT_UAV_ONLY_SIZE") != "0";
+    return on;
+  }
+
+  void
+  GetUAVOnlySize(uint32_t &width, uint32_t &height) {
+    float right = 0.0f, bottom = 0.0f;
+    for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+      auto &viewport = state_.Rasterizer.viewports[i];
+      if (!(viewport.Width > 0.0f && viewport.Height > 0.0f))
+        continue;
+      right = std::max(right, viewport.TopLeftX + viewport.Width);
+      bottom = std::max(bottom, viewport.TopLeftY + viewport.Height);
+    }
+    width = (uint32_t)std::ceil(std::min(right, (float)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
+    height = (uint32_t)std::ceil(std::min(bottom, (float)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
+  }
+
   /**
   Switch to render encoder and set all states (expect for pipeline state)
   */
@@ -5518,6 +5616,8 @@ public:
         auto &viewport = state_.Rasterizer.viewports[0];
         render_target_width = viewport.Width;
         render_target_height = viewport.Height;
+        if (UAVOnlySizeFix())
+          GetUAVOnlySize(render_target_width, render_target_height);
         sample_count = state->UAVOnlySampleCount();
         if (!(render_target_width && render_target_height)) {
           ERR("uav only rendering is enabled but viewport is empty");
@@ -5525,6 +5625,8 @@ public:
         }
         uav_only = true;
       }
+      uav_only_width_ = uav_only ? render_target_width : 0;
+      uav_only_height_ = uav_only ? render_target_height : 0;
 
       auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
@@ -5697,10 +5799,29 @@ public:
     Desc.SampleCount = state_.OutputMerger.SampleCount;
   }
 
+  /* madeira [mesh-index-key]: a geometry or tessellation pipeline reads the index buffer itself and is compiled for one
+   * index format, or for none. The pipeline that is set may only stay when this draw has the same.
+   * env.MADEIRA_DXMT_MESH_INDEX_KEY = 0: it always stays, as before. */
+  SM50_INDEX_BUFFER_FORMAT mesh_index_format_ = SM50_INDEX_BUFFER_FORMAT_NONE;
+
+  template <bool IndexedDraw>
+  void
+  CheckMeshIndexFormat() {
+    static const bool mesh_index_key = env::getEnvVar("MADEIRA_DXMT_MESH_INDEX_KEY") != "0";
+    SM50_INDEX_BUFFER_FORMAT format = SM50_INDEX_BUFFER_FORMAT_NONE;
+    if constexpr (IndexedDraw)
+      format = state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? SM50_INDEX_BUFFER_FORMAT_UINT32
+                                                                               : SM50_INDEX_BUFFER_FORMAT_UINT16;
+    if (mesh_index_key && mesh_index_format_ != format)
+      InvalidateRenderPipeline();
+    mesh_index_format_ = format;
+  }
+
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeTessellationRenderPipeline() {
     if (dxmt_no_mesh_draws()) return DrawCallStatus::Invalid;   /* ml869 */
+    CheckMeshIndexFormat<IndexedDraw>();
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
       return DrawCallStatus::Tessellation;
     auto HS = GetManagedShader<PipelineStage::Hull>();
@@ -5791,6 +5912,7 @@ public:
   DrawCallStatus
   FinalizeGeometryRenderPipeline() {
     if (dxmt_no_mesh_draws()) return DrawCallStatus::Invalid;   /* ml869 */
+    CheckMeshIndexFormat<IndexedDraw>();
     if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
       return DrawCallStatus::Geometry;
     if (!SwitchToRenderEncoder()) {
@@ -5982,6 +6104,10 @@ public:
       auto render_target_height = state_.OutputMerger.RenderTargetHeight == 0
                                       ? (UINT)state_.Rasterizer.viewports[0].Height
                                       : state_.OutputMerger.RenderTargetHeight;
+      if (uav_only_width_ && UAVOnlySizeFix()) {
+        render_target_width = uav_only_width_;
+        render_target_height = uav_only_height_;
+      }
       auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
       for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
         if (allow_scissor) {

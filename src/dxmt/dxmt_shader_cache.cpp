@@ -63,7 +63,8 @@ ShaderCache::ShaderCache(WMTMetalVersion metal_version) {
   /* madeira ml1382: shaders built with DXMT_PRECISE_MINMAX=0 (fast min/max) get their own file */
   path += str::format("shaders_", (unsigned int)metal_version,
                       env::getEnvVar("DXMT_PRECISE_MINMAX") == "0" ? "_fastminmax" : "",
-                      env::getEnvVar("MADEIRA_DXMT_TESS_LIMITS") == "1" ? "_tess2" : "", ".db");
+                      env::getEnvVar("MADEIRA_DXMT_TESS_LIMITS") == "1" ? "_tess2" : "",
+                      env::getEnvVar("MADEIRA_DXMT_SHADER_FIXES") == "0" ? "" : "_fix1", ".db");
   scache_writer_ = WMT::CacheWriter::alloc_init(path.c_str(), kDXMTShaderCacheVersion);
   scache_reader_ = WMT::CacheReader::alloc_init(path.c_str(), kDXMTShaderCacheVersion);
 }

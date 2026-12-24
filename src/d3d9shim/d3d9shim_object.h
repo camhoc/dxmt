@@ -118,6 +118,8 @@ struct d3d9shim_impl {
     uint32_t                       flags;
     uint32_t                       sublevel_slots; /* allocated entries */
     struct d3d9shim_device_extra * extra;        /* devices only */
+    uint32_t                       batch_bytes;  /* vertex or index buffer size */
+    uint32_t                       batch_index_format;
     HDC                            gdi_dc;       /* surfaces only: GetDC */
     HANDLE                         gdi_bitmap;
 };
@@ -169,6 +171,8 @@ struct d3d9shim_device_extra *d3d9shim_extra(struct d3d9shim_device *dev);
 const void *d3d9shim_kind_vtbl(unsigned int kind);
 
 /* ---- d3d9shim_main.c (transport) --------------------------------------- */
+int   d3d9shim_nfsw_profile(void);
+void  d3d9shim_batch_device(struct d3d9shim_device *dev);
 int   d3d9shim_transport_init(void);
 int   d3d9shim_transport_ready(void);
 void  d3d9shim_trace(const char *msg);

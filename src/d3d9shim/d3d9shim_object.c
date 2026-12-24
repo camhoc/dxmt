@@ -434,13 +434,23 @@ obj_release_locked(struct d3d9shim_object *obj)
 
     ref = (ULONG)(--obj->refcount);
     if (ref == 0) {
+        struct d3d9shim_object *release_last = NULL;
+
         if (impl->flags & D3D9SHIM_F_DEVICE_CHILD) {
             struct d3d9shim_object *dev = device_field(obj);
 
-            if (dev && dev != obj)
-                obj_release_locked(dev);
+            if (dev && dev != obj) {
+                if (d3d9shim_nfsw_profile())
+                    release_last = dev;
+                else
+                    obj_release_locked(dev);
+            }
         }
+        /* Destroying the device can also free a bound child. Finish our
+         * work on the child before dropping its public device reference. */
         obj_maybe_destroy(impl);
+        if (release_last)
+            obj_release_locked(release_last);
     }
     return ref;
 }
@@ -527,11 +537,16 @@ obj_destroy(struct d3d9shim_impl *impl)
             drop_child(&impl->o.swapchain.back_buffers[i]);
     }
     if (obj->kind == D3D9SHIM_KIND_DEVICE) {
-        for (i = 0; i < D3D9SHIM_MAX_SWAPCHAINS; i++)
-            drop_child(&impl->o.device.swapchains[i]);
-        for (i = 0; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; i++)
-            drop_child(&impl->o.device.render_targets[i]);
-        drop_child(&impl->o.device.depth_stencil);
+        if (d3d9shim_nfsw_profile()) {
+            /* Break the swapchain/back-buffer cycle before releasing it. */
+            d3d9shim_device_invalidate_children(&impl->o.device);
+        } else {
+            for (i = 0; i < D3D9SHIM_MAX_SWAPCHAINS; i++)
+                drop_child(&impl->o.device.swapchains[i]);
+            for (i = 0; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; i++)
+                drop_child(&impl->o.device.render_targets[i]);
+            drop_child(&impl->o.device.depth_stencil);
+        }
         for (i = 0; i < D3D9SHIM_MAX_TEXTURE_SLOTS; i++)
             drop_child(&impl->o.device.textures[i]);
         for (i = 0; i < D3D9_MAX_VERTEX_STREAMS; i++)
@@ -545,6 +560,8 @@ obj_destroy(struct d3d9shim_impl *impl)
             struct d3d9shim_object *parent = impl->o.device.d3d9;
 
             impl->o.device.d3d9 = NULL;
+            if (d3d9shim_nfsw_profile())
+                obj->parent = NULL; /* The public drop can free the interface. */
             obj_release_locked(parent);
         }
     }
@@ -654,10 +671,23 @@ create_wrapper(unsigned int kind, uint64_t handle)
     impl = obj_alloc_nolock(kind, handle, receiver, flags);
     if (!impl)
         return NULL;
+    if (kind == D3D9SHIM_KIND_VERTEXBUFFER && note_op() == D3D9OP_Device9Ex_CreateVertexBuffer)
+        impl->batch_bytes = ((const struct d3d9_Device9Ex_CreateVertexBuffer_params *)block)->size;
+    if (kind == D3D9SHIM_KIND_INDEXBUFFER && note_op() == D3D9OP_Device9Ex_CreateIndexBuffer) {
+        const struct d3d9_Device9Ex_CreateIndexBuffer_params *p = block;
+        impl->batch_bytes = p->size;
+        impl->batch_index_format = p->format;
+    }
     set_device_field(&impl->o.hdr, device);
     set_usage(&impl->o.hdr, usage);
     if (type_value)
         impl->o.hdr.type_value = type_value;
+    /* The allocator set the initial public count before we knew the
+     * device. Apply the same 0 -> 1 edge as a subsequent acquisition. */
+    if ((flags & D3D9SHIM_F_DEVICE_CHILD) && d3d9shim_nfsw_profile()) {
+        impl->o.hdr.refcount = 0;
+        obj_addref_locked(&impl->o.hdr);
+    }
     return &impl->o.hdr;
 }
 
@@ -872,9 +902,15 @@ adopt_child(struct d3d9shim_object *container, unsigned int kind,
             impl->o.surface.container = container;
         else if (child->kind == D3D9SHIM_KIND_VOLUME)
             impl->o.volume.container = container;
+        /* obj_destroy drops one non-device container pin per wrapper,
+         * even when a render target and back buffer alias each other. */
+        if (d3d9shim_nfsw_profile() && !(extra_flags & D3D9SHIM_F_SUBRESOURCE)
+            && container->kind != D3D9SHIM_KIND_DEVICE
+            && container->kind != D3D9SHIM_KIND_D3D9)
+            d3d9shim_obj_addref_private(container);
     }
     d3d9shim_obj_addref_private(child);
-    if (!(D3D9SHIM_IMPL(child)->flags & D3D9SHIM_F_SUBRESOURCE))
+    if (!d3d9shim_nfsw_profile() && !(D3D9SHIM_IMPL(child)->flags & D3D9SHIM_F_SUBRESOURCE))
         d3d9shim_obj_addref_private(container);
     return child;
 }

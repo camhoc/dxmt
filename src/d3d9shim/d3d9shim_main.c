@@ -201,6 +201,18 @@ extern LONG (WINAPI *__wine_unix_call_dispatcher)(d3d9shim_unixlib_handle_t,
                                                   unsigned int, void *);
 extern LONG WINAPI __wine_init_unix_call(void);
 
+/* The PE stderr stream may not reach Madeira's session log. */
+__declspec(dllimport) int __cdecl __wine_dbg_output(const char *text);
+
+static void d9b_trace(const char *message)
+{
+    char line[208];
+    snprintf(line, sizeof(line), "%s\n", message);
+    __wine_dbg_output(line);
+}
+
+#include "d3d9shim_batch.inc"
+
 static LONG transport_state;   /* 0 = untried, 1 = ready, -1 = failed */
 
 int
@@ -231,6 +243,8 @@ d3d9shim_transport_init(void)
     params.api_version = D3D9SHIM_API_VERSION;
     params.ptr_size = (uint32_t)sizeof(void *);
     params.op_count = D3D9SHIM_OP_COUNT;
+    int probe = d9b_requested(params.ptr_size);
+    if (probe) params.native_hash = D9B_QUERY;
     status = __wine_unix_call_dispatcher(__wine_unixlib_handle, D3D9OP_init,
                                          &params);
     if (status || params.status != D3D9SHIM_INIT_OK) {
@@ -249,6 +263,8 @@ d3d9shim_transport_init(void)
         transport_state = -1;
         return 0;
     }
+    if (probe && params.native_hash == D9B_ACK) d9b_enable();
+    else if (probe) d9b_trace("[nfsw-batch] no native support, using synchronous calls");
     transport_state = 1;
     d3d9shim_arena_init();
     return 1;
@@ -261,9 +277,13 @@ d3d9shim_native_call(unsigned int slot, void *block, unsigned int size)
 {
     LONG status;
 
-    (void)size;
     if (transport_state != 1 && !d3d9shim_transport_init())
         return 1;
+
+    if (d9b_ready) {
+        int queued = d9b_route(slot, block, size);
+        if (queued) return queued < 0 ? 1u : 0u;
+    }
 
     /* Remember what is in flight so d3d9shim_obj_from_native() can find the
      * new object's parent device without a second crossing. */
@@ -279,6 +299,8 @@ d3d9shim_native_call(unsigned int slot, void *block, unsigned int size)
     }
     if (status)
         return (uint32_t)status ? (uint32_t)status : 1u;
+
+    if (d9b_ready) d9b_result(slot, block);
 
     /* No shadow update here.  The generated deferred bodies apply the shadow
      * on BOTH arms -- the phase-2 arm before the ring append, the phase-1 arm

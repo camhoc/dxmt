@@ -569,7 +569,12 @@ TileBarrierContext::dispatch() {
     cmd_dispatch.width = kBarrierTileSize;
     cmd_dispatch.height = kBarrierTileSize;
 
-    if (auto pso_recover = ctx_.currentRenderEncoder()->last_pso) {
+    if (ctx_.currentRenderEncoder()->last_pso_nil) {
+      /* [nil-pso-skip]: put the nil back, so the draws of the failed pipeline stay skipped */
+      auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
+      cmd_recover.type = WMTRenderCommandSetPSO;
+      cmd_recover.pso = {};
+    } else if (auto pso_recover = ctx_.currentRenderEncoder()->last_pso) {
       auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd_recover.type = WMTRenderCommandSetPSO;
       cmd_recover.pso = pso_recover;

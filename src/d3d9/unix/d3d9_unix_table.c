@@ -30,14 +30,9 @@
 #include "d3d9_unix_glue.h"
 
 /* WOW64_DESIGN.md 7.4 rule 3: both tables the same length, the 32-bit
- * variant at the SAME index as its 64-bit twin.  Here they are the same
- * FUNCTIONS as well, and that is a property of the wire format rather than
- * a shortcut: a parameter block's pointer fields are uint32_t, so a block
- * can only have been written by a 32-bit caller and there is exactly one
- * correct way to read one.  A _32 variant would have nothing to do
- * differently.  The 64-bit table is present because load_builtin_unixlib
- * binds a PAIR; _d3d9_init refuses any caller whose pointer width is not 4,
- * so the 64-bit table can be entered but never lies about the result. */
+ * variant at the SAME index as its 64-bit twin. Only the WoW64 init
+ * slot handles the optional batch protocol. All ordinary calls keep
+ * their generated entries and the API hash remains unchanged. */
 
 /* Defined in d3d9_unix.c, one per slot. */
 extern NTSTATUS _d3d9_init(void *args);
@@ -364,6 +359,8 @@ extern NTSTATUS _d3d9_Query9_GetData(void *args);
 extern NTSTATUS _d3d9_arena_register(void *args);
 extern NTSTATUS _d3d9_window_state(void *args);
 extern NTSTATUS _d3d9_create_interface(void *args);
+
+#include "d3d9_batch.inc"
 
 const void *const dxmt_d3d9_unix_call_funcs[D3D9SHIM_OP_COUNT] = {
     /*   0 */ (const void *)_d3d9_init,
@@ -693,7 +690,7 @@ const void *const dxmt_d3d9_unix_call_funcs[D3D9SHIM_OP_COUNT] = {
 };
 
 const void *const dxmt_d3d9_unix_call_wow64_funcs[D3D9SHIM_OP_COUNT] = {
-    /*   0 */ (const void *)_d3d9_init,
+    /*   0 */ (const void *)d9b_entry,
     /*   1 */ (const void *)_d3d9_D3D9Ex_QueryInterface,
     /*   2 */ (const void *)_d3d9_D3D9Ex_AddRef,
     /*   3 */ (const void *)_d3d9_D3D9Ex_Release,

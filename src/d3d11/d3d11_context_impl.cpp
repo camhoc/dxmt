@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cstdlib>
 #include "d3d11_annotation.hpp"
+#include "util_env.hpp"   /* nil-pso-skip */
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
 #include "d3d11_enumerable.hpp"
@@ -48,6 +49,7 @@
 #include "util_env.hpp"
 #include "util_flags.hpp"
 #include "util_mullion_fix.hpp"
+#include "util_state_skip.hpp"   /* state-skip */
 #include "util_math.hpp"
 #include "util_win32_compat.h"
 
@@ -70,6 +72,16 @@ inline unsigned int BCCensusFormatOf(ID3D11Resource *r) {
 
 
 namespace dxmt {
+
+/* madeira [nil-pso-skip] (see winemetal_unix.c): env MADEIRA_DXMT_NIL_PSO_SKIP = 1. When a pipeline failed to build,
+ * send a nil SetPSO instead of none, so winemetal skips its draws; before, they ran with the previous pipeline or
+ * with none at all. Off by default: as before. Read once per process. */
+static bool
+MadeiraNilPsoSkip() {
+  static const bool on = env::getEnvVar("MADEIRA_DXMT_NIL_PSO_SKIP") == "1";
+  return on;
+}
+
 
 /* ml869: with d3d11.noMeshShaders=1 a geometry-shader or tessellated draw is
  * dropped before anything is encoded. ml754 skipped the mesh BINDINGS and
@@ -2374,8 +2386,12 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
+      if (MadeiraStateSkip() && state_.InputAssembler.InputLayout.ptr() == expected.ptr())
+        return; /* [state-skip]: the layout the context has changes no pipeline */
       state_.InputAssembler.InputLayout = std::move(expected);
     } else {
+      if (MadeiraStateSkip() && !state_.InputAssembler.InputLayout)
+        return; /* [state-skip] */
       state_.InputAssembler.InputLayout = nullptr;
     }
     InvalidateRenderPipeline();
@@ -2419,6 +2435,10 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     auto pBuffer = GetResourceCommon(pIndexBuffer);
+    /* [state-skip]: the buffer, format and offset the context has are bound already */
+    if (pBuffer && MadeiraStateSkip() && state_.InputAssembler.IndexBuffer.ptr() == pBuffer &&
+        state_.InputAssembler.IndexBufferFormat == Format && state_.InputAssembler.IndexBufferOffset == Offset)
+      return;
     if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) {
       state_.InputAssembler.IndexBuffer = pBuffer;
       EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
@@ -3438,6 +3458,12 @@ public:
         should_invalidate_pipeline = true;
       }
     }
+    /* [state-skip]: the factor is encoded again only when it changes. The stencil reference goes with the
+     * depth-stencil state, which OMSetDepthStencilState marks. */
+    static constexpr float kOnes[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const bool same_factor =
+        MadeiraStateSkip() &&
+        !memcmp(state_.OutputMerger.BlendFactor, BlendFactor ? BlendFactor : kOnes, sizeof(float[4]));
     if (BlendFactor) {
       memcpy(state_.OutputMerger.BlendFactor, BlendFactor, sizeof(float[4]));
     } else {
@@ -3453,7 +3479,8 @@ public:
     if (should_invalidate_pipeline) {
       InvalidateRenderPipeline();
     }
-    dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+    if (!same_factor)
+      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
   }
   void
   STDMETHODCALLTYPE
@@ -3480,6 +3507,10 @@ public:
   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    /* [state-skip]: every pass starts with this state marked, so the one the context has is encoded already */
+    if (MadeiraStateSkip() && state_.OutputMerger.StencilRef == StencilRef &&
+        state_.OutputMerger.DepthStencilState == com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState).ptr())
+      return;
     if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
       state_.OutputMerger.DepthStencilState = expected.ptr();
     } else {
@@ -3530,6 +3561,8 @@ public:
         ERR("RSSetState: invalid ID3D11RasterizerState object.");
       }
     } else {
+      if (!state_.Rasterizer.RasterizerState && MadeiraStateSkip())
+        return; /* [state-skip]: the default state is encoded already */
       if (state_.Rasterizer.RasterizerState) {
         if (state_.Rasterizer.RasterizerState->IsScissorEnabled() != default_rasterizer_state->IsScissorEnabled()) {
           dirty_state.set(DirtyState::Scissors);
@@ -3903,6 +3936,8 @@ public:
         D3D11_ASSERT(0 && "unexpected shader object");
       }
     } else {
+      if (!ShaderStage.Shader && MadeiraStateSkip())
+        return; /* [state-skip]: clearing an empty stage changes no pipeline */
       ShaderStage.Shader = nullptr;
     }
 
@@ -4256,14 +4291,19 @@ public:
         bool replaced = false;
         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
         if (!replaced) {
+          bool changed = false;
           if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
             VertexBuffers.set_dirty(slot);
             entry.Stride = pStrides[slot - StartSlot];
+            changed = true;
           }
           if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
             VertexBuffers.set_dirty(slot);
             entry.Offset = pOffsets[slot - StartSlot];
+            changed = true;
           }
+          if (!changed && MadeiraStateSkip())
+            continue; /* [state-skip]: bound already at this offset and stride */
           EmitST([=, offset = entry.Offset,
                 stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
             enc.bindVertexBufferOffset(slot, offset, stride);
@@ -5662,12 +5702,20 @@ public:
       pso->GetPipeline(&GraphicsPipeline); // may block
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
-      if (!GraphicsPipeline.PipelineState)
+      if (!GraphicsPipeline.PipelineState) {
+        if (MadeiraNilPsoSkip()) { /* [nil-pso-skip] */
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+          cmd.type = WMTRenderCommandSetPSO;
+          cmd.pso = {};
+          render_encoder->last_pso_nil = 1;
+        }
         return;
+      }
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
       render_encoder->last_pso = GraphicsPipeline.PipelineState;
+      render_encoder->last_pso_nil = 0;
     });
 
     cmdbuf_state = CommandBufferState::TessellationRenderPipelineReady;
@@ -5709,12 +5757,20 @@ public:
       render_encoder->use_geometry = 1;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState)
+      if (!GraphicsPipeline.PipelineState) {
+        if (MadeiraNilPsoSkip()) { /* [nil-pso-skip] */
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+          cmd.type = WMTRenderCommandSetPSO;
+          cmd.pso = {};
+          render_encoder->last_pso_nil = 1;
+        }
         return;
+      }
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
       render_encoder->last_pso = GraphicsPipeline.PipelineState;
+      render_encoder->last_pso_nil = 0;
     });
 
     cmdbuf_state = CommandBufferState::GeometryRenderPipelineReady;
@@ -5771,12 +5827,20 @@ public:
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState)
+      if (!GraphicsPipeline.PipelineState) {
+        if (MadeiraNilPsoSkip()) { /* [nil-pso-skip] */
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+          cmd.type = WMTRenderCommandSetPSO;
+          cmd.pso = {};
+          enc.currentRenderEncoder()->last_pso_nil = 1;
+        }
         return;
+      }
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
       enc.currentRenderEncoder()->last_pso = GraphicsPipeline.PipelineState;
+      enc.currentRenderEncoder()->last_pso_nil = 0;
     });
 
     cmdbuf_state = CommandBufferState::RenderPipelineReady;
@@ -5937,8 +6001,15 @@ public:
                ArgumentEncodingContext &enc) {
       MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline;
       pso->GetPipeline(&ComputePipeline); // may block
-      if (!ComputePipeline.PipelineState)
+      if (!ComputePipeline.PipelineState) {
+        if (MadeiraNilPsoSkip()) { /* [nil-pso-skip] */
+          auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_setpso>();
+          cmd.type = WMTComputeCommandSetPSO;
+          cmd.pso = {};
+          cmd.threadgroup_size = tg_size;
+        }
         return;
+      }
       auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_setpso>();
       cmd.type = WMTComputeCommandSetPSO;
       cmd.pso = ComputePipeline.PipelineState;

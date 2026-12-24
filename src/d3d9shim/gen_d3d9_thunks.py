@@ -1698,26 +1698,24 @@ def emit_unix_table_c():
 #include "d3d9_unix_glue.h"
 
 /* WOW64_DESIGN.md 7.4 rule 3: both tables the same length, the 32-bit
- * variant at the SAME index as its 64-bit twin.  Here they are the same
- * FUNCTIONS as well, and that is a property of the wire format rather than
- * a shortcut: a parameter block's pointer fields are uint32_t, so a block
- * can only have been written by a 32-bit caller and there is exactly one
- * correct way to read one.  A _32 variant would have nothing to do
- * differently.  The 64-bit table is present because load_builtin_unixlib
- * binds a PAIR; _d3d9_init refuses any caller whose pointer width is not 4,
- * so the 64-bit table can be entered but never lies about the result. */
+ * variant at the SAME index as its 64-bit twin. Only the WoW64 init
+ * slot handles the optional batch protocol. All ordinary calls keep
+ * their generated entries and the API hash remains unchanged. */
 
 /* Defined in d3d9_unix.c, one per slot. */""")
     for i, (opname, it, m) in enumerate(OPS):
         o.append("extern NTSTATUS _d3d9_%s(void *args);" % op_symbol(it, m))
         del opname, i
     o.append("")
+    o.append('#include "d3d9_batch.inc"')
+    o.append("")
     for table in ("dxmt_d3d9_unix_call_funcs", "dxmt_d3d9_unix_call_wow64_funcs"):
         o.append("const void *const %s[D3D9SHIM_OP_COUNT] = {" % table)
         for i, (opname, it, m) in enumerate(OPS):
-            o.append("    /* %3d */ (const void *)_d3d9_%s,"
-                     % (i, op_symbol(it, m)))
-            del opname
+            entry = "_d3d9_" + op_symbol(it, m)
+            if table == "dxmt_d3d9_unix_call_wow64_funcs" and opname == "D3D9OP_init":
+                entry = "d9b_entry"
+            o.append("    /* %3d */ (const void *)%s," % (i, entry))
         o.append("};")
         o.append("")
     o.append("""_Static_assert(sizeof(dxmt_d3d9_unix_call_funcs)

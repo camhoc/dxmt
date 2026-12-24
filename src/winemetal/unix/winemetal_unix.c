@@ -3286,6 +3286,67 @@ static uint32_t wmt_compute_cmd_size(unsigned type, const struct wmtcmd_base *c,
   }
 }
 
+/* madeira [nil-pso-skip] Credit: icey9527 (https://github.com/icey9527/Madeira-15.6, commits aa80acc7 and c5fa0477,
+ * "winemetal: skip nil render/compute PSO and its draws (prevents AGXMetal13_3 deadlock)"; Madeira tree, LGPL-2.1),
+ * reworked for Madeira. A pipeline that failed to build reaches the encoder as a nil PSO (madeira-d3d12 variants, and
+ * D3D11 with the switch on, see d3d11_context_impl.cpp); Metal then draws with no pipeline, which can hang the GPU.
+ * env MADEIRA_DXMT_NIL_PSO_SKIP = 1: draws and dispatches after a nil SetPSO are skipped until the next real SetPSO
+ * in the same command list. Off by default (unset or anything but 1): as before. The nil SetPSO is logged either way.
+ * Unlike the original, a list with no SetPSO of its own still draws: Metal.hpp's one-command helpers (GS/TS argument
+ * marshal) send SetPSO and the draw as two separate lists. The wmtr (remote) route is not covered. */
+static int wmt_nil_pso_skip_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_DXMT_NIL_PSO_SKIP");
+    int v = e && e[0] == '1' && e[1] == '\0';
+    if (v)
+      fprintf(stderr, "[nil-pso-skip] on (MADEIRA_DXMT_NIL_PSO_SKIP=1)\n");
+    on = v;
+  }
+  return on;
+}
+
+static void wmt_nil_pso_note(int compute) {
+  static unsigned seen[2];
+  if (seen[compute]++ < 8)
+    fprintf(stderr, "[nil-pso-skip] nil %s PSO (%s)\n", compute ? "compute" : "render",
+            wmt_nil_pso_skip_on() ? "its draws skipped" : "switch off, encoded as before");
+}
+
+static int wmt_render_cmd_is_draw(uint32_t type) {
+  switch ((enum WMTRenderCommandType)type) {
+  case WMTRenderCommandDraw:
+  case WMTRenderCommandDrawIndexed:
+  case WMTRenderCommandDrawIndirect:
+  case WMTRenderCommandDrawIndexedIndirect:
+  case WMTRenderCommandDrawMeshThreadgroups:
+  case WMTRenderCommandDrawMeshThreadgroupsIndirect:
+  case WMTRenderCommandDXMTGeometryDraw:
+  case WMTRenderCommandDXMTGeometryDrawIndexed:
+  case WMTRenderCommandDXMTGeometryDrawIndirect:
+  case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
+  case WMTRenderCommandDXMTTessellationMeshDraw:
+  case WMTRenderCommandDXMTTessellationMeshDrawIndexed:
+  case WMTRenderCommandDXMTTessellationMeshDrawIndirect:
+  case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect:
+  case WMTRenderCommandDispatchThreadsPerTile:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static int wmt_compute_cmd_is_dispatch(uint32_t type) {
+  switch ((enum WMTComputeCommandType)type) {
+  case WMTComputeCommandDispatch:
+  case WMTComputeCommandDispatchThreads:
+  case WMTComputeCommandDispatchIndirect:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 static NTSTATUS
 _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
@@ -3327,7 +3388,12 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   wmt_census_batch(next, 1);
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
   MTLSize threadgroup_size = {0, 0, 0};
+  BOOL nil_pso = NO; /* [nil-pso-skip] only ever YES with the switch on */
   while (next) {
+    if (nil_pso && wmt_compute_cmd_is_dispatch(next->type)) {
+      next = next->next.ptr;
+      continue;
+    }
     switch ((enum WMTComputeCommandType)next->type) {
     default:
       assert(!next->type && "unhandled compute command type");
@@ -3353,6 +3419,15 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTComputeCommandSetPSO: {
       struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
+      if (!body->pso) {
+        wmt_nil_pso_note(1);
+        if (wmt_nil_pso_skip_on()) {
+          nil_pso = YES;
+          break;
+        }
+      } else {
+        nil_pso = NO;
+      }
       [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
       threadgroup_size.width = body->threadgroup_size.width;
       threadgroup_size.height = body->threadgroup_size.height;
@@ -3495,7 +3570,12 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   wmt_shadow_batch(next);
   wmt_census_batch(next, 0);
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+  BOOL nil_pso = NO; /* [nil-pso-skip] only ever YES with the switch on */
   while (next) {
+    if (nil_pso && wmt_render_cmd_is_draw(next->type)) {
+      next = next->next.ptr;
+      continue;
+    }
     switch ((enum WMTRenderCommandType)next->type) {
     default:
       assert(!next->type && "unhandled render command type");
@@ -3614,6 +3694,15 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetPSO: {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
+      if (!body->pso) {
+        wmt_nil_pso_note(0);
+        if (wmt_nil_pso_skip_on()) {
+          nil_pso = YES;
+          break;
+        }
+      } else {
+        nil_pso = NO;
+      }
       [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
       break;
     }

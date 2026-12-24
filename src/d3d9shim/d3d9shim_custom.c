@@ -156,6 +156,7 @@ d3d9shim_custom_create_device(IDirect3D9Ex *iface, UINT adapter_idx,
     else
         d3d9shim_window_push(device_window, 0);
 
+    d3d9shim_batch_device(is_ex ? NULL : dev);
     *device_out = dev;
     return hr;
 }

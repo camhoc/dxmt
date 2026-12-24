@@ -224,6 +224,7 @@ struct RenderEncoderData : EncoderData {
   bool use_emulated_so = 0;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
+  bool last_pso_nil = 0; /* [nil-pso-skip]: the last pipeline failed and a nil SetPSO went out (switch on only) */
 };
 
 struct ComputeEncoderData : EncoderData {

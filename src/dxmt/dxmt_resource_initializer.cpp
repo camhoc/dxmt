@@ -19,6 +19,9 @@
 #include <memory>
 #include "Metal.hpp"
 #include "dxmt_resource_initializer.hpp"
+#include "util_state_skip.hpp"   /* state-skip */
+#include <cstring>
+#include <vector>
 #include "dxmt_format.hpp"
 #include "util_math.hpp"
 #include <cstdint>
@@ -788,7 +791,35 @@ ResourceInitializer::initDepthStencilWithData(
     ALLOC_GPU(depth_buf, depth_bytes_per_image);
     ALLOC_GPU(stencil_buf, stencil_bytes_per_image);
 
-    for (auto row = 0u; row < height_sub; row++) {
+    /* [state-skip]: split the planes here and write each buffer once; a write is a call into the Metal side, and the
+     * loop below makes two for each texel. Mullion 75d828aa. */
+    const bool split_at_once = MadeiraStateSkip();
+    if (split_at_once) {
+      std::vector<float> depth_plane((size_t)width_sub * height_sub);
+      std::vector<uint8_t> stencil_plane(stencil_bytes_per_image);
+      for (auto row = 0u; row < height_sub; row++) {
+        auto src_data = static_cast<const uint8_t *>(ptr_add(data, row * row_pitch));
+        float *depth_row = depth_plane.data() + (size_t)row * width_sub;
+        uint8_t *stencil_row = stencil_plane.data() + row * stencil_bytes_per_row;
+        if (is_d24s8) {
+          for (auto x = 0u; x < width_sub; x++) {
+            uint32_t packed;
+            memcpy(&packed, src_data + x * 4, 4);
+            depth_row[x] = (float)(packed & 0xFFFFFF) / (float)(0xFFFFFF);
+            stencil_row[x] = (uint8_t)(packed >> 24);
+          }
+        } else {
+          for (auto x = 0u; x < width_sub; x++) {
+            memcpy(depth_row + x, src_data + x * 8, 4);
+            stencil_row[x] = src_data[x * 8 + 4];
+          }
+        }
+      }
+      depth_buf.updateContents(depth_buf_offset, depth_plane.data(), depth_bytes_per_image);
+      stencil_buf.updateContents(stencil_buf_offset, stencil_plane.data(), stencil_bytes_per_image);
+    }
+
+    for (auto row = 0u; !split_at_once && row < height_sub; row++) {
       auto src_data = ptr_add(data, row * row_pitch);
 
       if (is_d24s8) {

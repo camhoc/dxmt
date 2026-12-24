@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "dxbc_converter.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/ShaderBinary.h"
@@ -340,6 +341,7 @@ llvm::Error convert_dxbc_pixel_shader(
    * the names must match the signature attribute names exactly, and the only way to guarantee that is
    * to build them with the same code that builds this shader's own. */
   std::unordered_set<std::string> provided_interpolants;
+  std::unordered_map<std::string, SignatureContext::vs_interpolant_info> provided_interpolant_info;
   bool have_vertex_interface = false;
   {
     SM50_SHADER_PSO_VERTEX_INTERFACE_DATA *vs_iface = nullptr;
@@ -351,8 +353,15 @@ llvm::Error convert_dxbc_pixel_shader(
       if (DXBCGetOutputSignature(vs_iface->vertex_bytecode, &vs_out) == S_OK) {
         const D3D11_SIGNATURE_PARAMETER *vs_params;
         vs_out.RastSignature()->GetParameters(&vs_params);
-        for (unsigned i = 0; i < vs_out.RastSignature()->GetNumParameters(); i++)
-          provided_interpolants.insert(Signature(vs_params[i]).consistentAttributeName());
+        for (unsigned i = 0; i < vs_out.RastSignature()->GetNumParameters(); i++) {
+          Signature vs_sig(vs_params[i]);
+          provided_interpolants.insert(vs_sig.consistentAttributeName());
+          /* ps-pair-types: first writer of a name wins, as the set above. */
+          provided_interpolant_info.emplace(
+            vs_sig.consistentAttributeName(),
+            SignatureContext::vs_interpolant_info{vs_sig.componentType(), (uint32_t)vs_params[i].SystemValue}
+          );
+        }
         have_vertex_interface = true;
       }
     }
@@ -380,8 +389,17 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.disable_depth_output = pso_disable_depth_output;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
-    if (have_vertex_interface)
+    if (have_vertex_interface) {
       sig_ctx.provided_interpolants = &provided_interpolants;
+      sig_ctx.provided_interpolant_info = &provided_interpolant_info;
+      /* ps-pair-types: off line env.MADEIRA_PS_PAIR_TYPES = 0 (the default).
+       * The caller keys its shader cache on the same variable. */
+      static const bool pair_types = [] {
+        const char *v = std::getenv("MADEIRA_PS_PAIR_TYPES");
+        return v && v[0] == '1';
+      }();
+      sig_ctx.ps_pair_types = pair_types;
+    }
     sig_ctx.pso_sample_mask = pso_sample_mask;
     if (pso_pixel_formats)
       memcpy(sig_ctx.pixel_formats, pso_pixel_formats, sizeof(sig_ctx.pixel_formats));
@@ -403,6 +421,22 @@ llvm::Error convert_dxbc_pixel_shader(
           sig_ctx.ps_inputs_zeroed, sig_ctx.ps_inputs_seen,
           (unsigned)provided_interpolants.size(),
           sig_ctx.ps_inputs_zeroed_names.c_str()
+        );
+    }
+    /* ps-pair-types: every PS input the paired VS writes with another type or
+     * as a system value. Without the fix, Metal rejects this pipeline and every
+     * draw through it is skipped. Logged whether or not the fix is on. */
+    if (have_vertex_interface && sig_ctx.ps_inputs_mismatched) {
+      static unsigned reported_mm;
+      unsigned n = ++reported_mm;
+      if (n <= 24 || (n % 128) == 0)
+        fprintf(
+          stderr,
+          "[airconv] ps-pair-types %s %u of %u PS inputs the paired VS writes "
+          "with another type or as a system value: %s\n",
+          sig_ctx.ps_pair_types ? "FIXED" : "NOT FIXED (env.MADEIRA_PS_PAIR_TYPES = 1 fixes)",
+          sig_ctx.ps_inputs_mismatched, sig_ctx.ps_inputs_seen,
+          sig_ctx.ps_inputs_mismatched_names.c_str()
         );
     }
   }

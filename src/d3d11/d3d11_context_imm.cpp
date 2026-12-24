@@ -1,3 +1,4 @@
+#include <atomic>
 #include "config/config.hpp"
 #include "d3d11_context_state.hpp"
 #include "d3d11_fence.hpp"
@@ -7,8 +8,36 @@
 #include "d3d11_context_impl.cpp"
 #include "dxmt_context.hpp"
 #include "dxmt_staging.hpp"
+#include "util_env.hpp"
+#include <chrono>
 
 namespace dxmt {
+/* dxmt-getdata-park-1 (Dec 18 2026): bounded park for event-query GetData
+ * spin loops, from upstream Madeira PR #680 by Muhammad Mugni Hadi
+ * (mugnimaestra). Madeira change: OFF by default (upstream on) and event
+ * queries only (our occlusion query API differs; not ported).
+ * env.MADEIRA_D3D11_GETDATA_PARK = 1 in ONE game's own config turns it on. */
+static bool
+d3d11GetDataParkEnabled() {
+  static const bool enabled = [] {
+    bool on = env::getEnvVar("MADEIRA_D3D11_GETDATA_PARK") == "1";
+    Logger::info(
+        "[d3d11-getdata-park] rev=dxmt-getdata-park-1 " + std::string(on ? "on" : "off") +
+        " (MADEIRA_D3D11_GETDATA_PARK=1 parks event-query GetData spin loops)"
+    );
+    return on;
+  }();
+  return enabled;
+}
+
+static uint64_t
+d3d11SteadyNowNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
 struct ContextInternalState {
   using device_mutex_t = d3d11_device_mutex;
   CommandQueue &cmd_queue;
@@ -163,6 +192,11 @@ public:
       case D3D11_MAP_READ_WRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
+        if (unlikely(DrawCostTraceOn())) {   /* aau-draw-cost-trace */
+          const bool cb = bind_flag & D3D11_BIND_CONSTANT_BUFFER;
+          (cb ? g_draw_cost.cb_map_discard : g_draw_cost.buf_map_discard).fetch_add(1, std::memory_order_relaxed);
+          (cb ? g_draw_cost.cb_map_bytes : g_draw_cost.buf_map_bytes).fetch_add(buffer_length, std::memory_order_relaxed);
+        }
         if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
           state_.InputAssembler.VertexBuffers.set_dirty();
         }
@@ -183,6 +217,11 @@ public:
         break;
       }
       case D3D11_MAP_WRITE_NO_OVERWRITE: {
+        if (unlikely(DrawCostTraceOn())) {   /* aau-draw-cost-trace */
+          const bool cb = bind_flag & D3D11_BIND_CONSTANT_BUFFER;
+          (cb ? g_draw_cost.cb_map_nooverwrite : g_draw_cost.buf_map_nooverwrite).fetch_add(1, std::memory_order_relaxed);
+          (cb ? g_draw_cost.cb_map_bytes : g_draw_cost.buf_map_bytes).fetch_add(buffer_length, std::memory_order_relaxed);
+        }
         pMappedResource->pData = dynamic->immediateMappedMemory();
         pMappedResource->RowPitch = buffer_length;
         pMappedResource->DepthPitch = buffer_length;
@@ -366,6 +405,9 @@ public:
       UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
                     dynamic->buffer, row_pitch, depth_pitch);
     }
+    if (GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
+      std::atomic_thread_fence(std::memory_order_release);
+    }
   }
 
   void
@@ -424,7 +466,9 @@ public:
     case D3D11_QUERY_EVENT: {
       if (ctx_state.has_dirty_op_since_last_event) {
         auto event_id = cmd_queue.GetNextEventSeqId();
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
+        auto chunk_seq = cmd_queue.CurrentSeqId();   /* dxmt-getdata-park-1 */
+        last_event_chunk_seq_ = chunk_seq;
+        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id, chunk_seq);
         InvalidateCurrentPass(true);
         EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
           enc.signalEvent(event_id);
@@ -432,7 +476,8 @@ public:
         promote_flush = true;
         ctx_state.has_dirty_op_since_last_event = false;
       } else {
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
+        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(
+            cmd_queue.GetCurrentEventSeqId(), last_event_chunk_seq_);   /* dxmt-getdata-park-1 */
       }
       break;
     }
@@ -452,7 +497,8 @@ public:
         EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
           enc.endVisibilityResultQuery(std::move(query));
         });
-      promote_flush = true;
+      if (!d3d11OcclusionNoFlushEnabled())
+        promote_flush = true;
       break;
     }
     case D3D11_QUERY_PIPELINE_STATISTICS:
@@ -481,13 +527,17 @@ public:
       return E_INVALIDARG;
 
     HRESULT hr = S_FALSE;
+    MTLD3D11EventQuery *event_query = nullptr;   /* dxmt-getdata-park-1 */
+    uint64_t query_target_seq = 0;
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (desc.Query) {
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
-      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
+      event_query = static_cast<MTLD3D11EventQuery *>(pAsync);
+      query_target_seq = event_query->TargetChunkSeqId();
+      switch (event_query->CheckEventState(cmd_queue.SignaledEventSeqId())) {
       case EventState::Pending:
         break;
       case EventState::Stall:
@@ -504,6 +554,29 @@ public:
     default:
       break;
     }
+
+    /* dxmt-getdata-park-1: after a tight burst of S_FALSE polls, flush if the
+     * target chunk is not committed yet, then park on the CPU fence (bounded). */
+    if (hr == S_FALSE && event_query && d3d11GetDataParkEnabled()) {
+      uint32_t burst = event_query->RecordPendingPoll(d3d11SteadyNowNs());
+      if (burst > kEventPollsBeforePark && query_target_seq != 0) {
+        if (query_target_seq >= cmd_queue.CurrentSeqId()) {
+          cmd_queue.CurrentFrameStatistics().event_stall++;
+          Flush();
+        }
+        GetDataFlags |= D3D11_ASYNC_GETDATA_DONOTFLUSH;
+        bool parked_and_signaled = false;
+        if (cmd_queue.WaitCPUFenceBounded(query_target_seq, kEventPollParkNanos)) {
+          if (event_query->CheckEventState(cmd_queue.SignaledEventSeqId()) == EventState::Signaled) {
+            hr = S_OK;
+            parked_and_signaled = true;
+          }
+        }
+        if (!parked_and_signaled)
+          event_query->NoteParkReturn(d3d11SteadyNowNs());
+      }
+    }
+
     switch (desc.Query) {
     case D3D11_QUERY_EVENT: {
       if (pData)
@@ -560,7 +633,9 @@ public:
            ? g_perf.polls_event
            : g_perf.polls_other)
           .fetch_add(1, std::memory_order_relaxed);
-    if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
+    if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0 &&
+        (!d3d11GetDataParkEnabled() || query_target_seq == 0 ||
+         query_target_seq >= cmd_queue.CurrentSeqId())) {   /* dxmt-getdata-park-1 */
       cmd_queue.CurrentFrameStatistics().event_stall++;
       Flush();
     }
@@ -681,6 +756,7 @@ public:
   Commit() override {
     promote_flush = false;
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
+    last_event_chunk_seq_ = ctx_state.cmd_queue.CurrentSeqId();   /* dxmt-getdata-park-1 */
     ctx_state.cmd_queue.CommitCurrentChunk();
     ctx_state.has_dirty_op_since_last_event = false;
   };
@@ -786,6 +862,7 @@ private:
   bool ignore_map_flag_no_wait_;
   uint64_t staging_rename_budget_;
   uint64_t staging_rename_refusals_ = 0;
+  uint64_t last_event_chunk_seq_ = 0;   /* dxmt-getdata-park-1 */
   Com<MTLD3D11DeviceContextState, false> state_object_;
 };
 

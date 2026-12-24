@@ -154,6 +154,33 @@ static const struct {
 // Whether a fullscreen present may name this extent. The refresh rate is matched
 // only when the app pins a nonzero FullScreen_RefreshRateInHz, and only against a
 // real mode: a scaled extent carries no refresh rate of its own.
+//
+// MADEIRA (d3d9-desktop-mode, opt-in MADEIRA_D3D9_DESKTOP_MODE=1): the virtual
+// monitor's CURRENT extent (the iOS resolution knob, e.g. 1408x648) is not in
+// the enumerated list, so a game that asks for "the desktop resolution"
+// fullscreen had every Reset refused (D3DERR_INVALIDCALL). Native Windows
+// always accepts the current mode. Read once per process.
+static bool
+isDesktopModeExtent(UINT adapter, UINT width, UINT height, UINT refreshRate) {
+  static const bool enabled = env::getEnvVar("MADEIRA_D3D9_DESKTOP_MODE") == "1";
+  if (!enabled)
+    return false;
+  HMONITOR mon = wsi::enumMonitors(adapter);
+  wsi::WsiMode cur{};
+  if (!mon || !wsi::getCurrentDisplayMode(mon, &cur))
+    return false;
+  if (cur.width != width || cur.height != height)
+    return false;
+  if (refreshRate != 0 && refreshRateHzOr60(cur) != refreshRate)
+    return false;
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true))
+    Logger::info(str::format(
+        "[d3d9-modes] fullscreen ", width, "x", height,
+        " accepted as the desktop mode (MADEIRA_D3D9_DESKTOP_MODE=1)"));
+  return true;
+}
+
 static bool
 isPresentableFullscreenExtent(UINT adapter, UINT width, UINT height, UINT refreshRate) {
   for (const auto &m : adapterModes(adapter)) {
@@ -163,6 +190,8 @@ isPresentableFullscreenExtent(UINT adapter, UINT width, UINT height, UINT refres
       continue;
     return true;
   }
+  if (isDesktopModeExtent(adapter, width, height, refreshRate))
+    return true;
   return std::any_of(std::begin(kPresentableExtents), std::end(kPresentableExtents), [&](const auto &e) {
     return e.width == width && e.height == height;
   });
@@ -794,6 +823,18 @@ namespace {
 // (wined3d utils.c); apps fall back to D24X8 / D16. D32F_LOCKABLE stays: it
 // is the only float depth format, used as a plain depth buffer (the unlikely
 // lock path is the separate lockable-depth feature).
+// d3d9-support-df-formats: read once from DXMT_CONFIG.
+bool
+supportDFFormats() {
+  static const bool on = [] {
+    bool v = Config::getInstance().getOption<bool>("d3d9.supportDFFormats", true);
+    if (!v)
+      Logger::info("[d3d9-support-df-formats] DF24 / DF16 are not advertised (d3d9.supportDFFormats = False)");
+    return v;
+  }();
+  return on;
+}
+
 bool
 isDSFormat(D3DFORMAT f) {
   switch (f) {
@@ -813,9 +854,15 @@ isDSFormat(D3DFORMAT f) {
   // with no wined3d support at all (they come from d9vk / DXVK), so this set
   // advertises INTZ on the wined3d precedent and DF16 / DF24 on the d9vk one.
   case D3DFMT_INTZ:
+    return true;
+  // d3d9-support-df-formats: d3d9.supportDFFormats = False hides the two ATI
+  // FOURCCs, the option DXVK has under the same name (its d3d9_options.cpp;
+  // DXVK also hides them whenever the adapter reports NVIDIA, d3d9_adapter.cpp).
+  // A title that picks its shadow path from these probes then takes the
+  // hardware-PCF (D24X8 / D24S8 texture) path. Default True = no change.
   case D3DFMT_DF24:
   case D3DFMT_DF16:
-    return true;
+    return supportDFFormats();
   default:
     return false;
   }

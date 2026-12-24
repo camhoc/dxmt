@@ -39,11 +39,13 @@
 #include "d3d11_query.hpp"
 #include "dxmt_buffer.hpp"
 #include "dxmt_context.hpp"
+#include "dxmt_draw_cost.hpp"   /* aau-draw-cost-trace */
 #include "dxmt_format.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_staging.hpp"
 #include "d3d11_resource.hpp"
 #include "dxmt_texture.hpp"
+#include "util_env.hpp"
 #include "util_flags.hpp"
 #include "util_mullion_fix.hpp"
 #include "util_math.hpp"
@@ -316,6 +318,7 @@ public:
   ID3D11Resource *pResource;
   MTL_DXGI_FORMAT_DESC FormatDescription;
   D3D11_RESOURCE_DIMENSION Dimension;
+  uint32_t PlanarLumaHeight = 0; /* NV12: rows of the luma plane */
   union {
     D3D11_TEXTURE1D_DESC Texture1DDesc;
     D3D11_TEXTURE2D_DESC1 Texture2DDesc;
@@ -337,6 +340,13 @@ public:
       break;
     case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
       static_cast<ID3D11Texture2D1 *>(pResource)->GetDesc1(&Texture2DDesc);
+      if (Texture2DDesc.Format == DXGI_FORMAT_NV12) {
+        /* Copies and updates work on the physical R8 layout: the luma rows,
+         * then the chroma rows. */
+        PlanarLumaHeight = Texture2DDesc.Height;
+        Texture2DDesc.Height += Texture2DDesc.Height / 2;
+        Texture2DDesc.Format = DXGI_FORMAT_R8_UNORM;
+      }
       MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Texture2DDesc.Format, FormatDescription);
       break;
     case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
@@ -667,14 +677,40 @@ inline std::atomic<uint32_t> g_cp_bc_stg_unsupported{0};
 inline std::atomic<uint32_t> g_cp_bc_stg_decoded{0};   /* ml747 */
 inline std::atomic<uint32_t> g_cp_bc_stg_fail{0};      /* ml747 */
 
+inline bool d3d11OcclusionNoFlushEnabled() {
+  static const bool enabled = [] {
+    /* dxmt-occlusion-no-flush-1 (Dec 18 2026): from upstream Madeira PR #684 by
+     * Muhammad Mugni Hadi (mugnimaestra). Madeira change: OFF by default (upstream
+     * has it on). env.MADEIRA_D3D11_OCCLUSION_NO_FLUSH = 1 in ONE game's own config
+     * turns it on; unset or 0 = promote_flush on End(OCCLUSION) as before. */
+    bool on = env::getEnvVar("MADEIRA_D3D11_OCCLUSION_NO_FLUSH") == "1";
+    Logger::info(
+        "[d3d11-occ-no-flush] rev=dxmt-occlusion-no-flush-1 " + std::string(on ? "on" : "off") +
+        " (MADEIRA_D3D11_OCCLUSION_NO_FLUSH=1 skips promote_flush on End(OCCLUSION))"
+    );
+    return on;
+  }();
+  return enabled;
+}
+
 inline void BCStreamReport() {
   static std::atomic<uint32_t> tick{0};
   if ((tick.fetch_add(1, std::memory_order_relaxed) & 0x3FF) != 0)
     return;
-  static const char *const kName[16] = {"?","BC1","BC2","BC3","BC4u","BC5u","?","BC7",
-                                        "?","?","?","?","?","?","BC4s","BC5s"};
   uint32_t total = 0;
   for (int i = 0; i < 16; i++) total += g_bc_stream_ok[i].load(std::memory_order_relaxed);
+  if (total == 0 &&
+      g_bc_stream_fail.load(std::memory_order_relaxed) == 0 &&
+      g_bc_clamp_xlated.load(std::memory_order_relaxed) == 0 &&
+      g_bc_clamp_dropped.load(std::memory_order_relaxed) == 0 &&
+      g_cp_xlated.load(std::memory_order_relaxed) == 0 &&
+      g_cp_dropped.load(std::memory_order_relaxed) == 0 &&
+      g_cp_bc_stg_unsupported.load(std::memory_order_relaxed) == 0 &&
+      g_cp_bc_stg_decoded.load(std::memory_order_relaxed) == 0 &&
+      g_cp_bc_stg_fail.load(std::memory_order_relaxed) == 0)
+    return;
+  static const char *const kName[16] = {"?","BC1","BC2","BC3","BC4u","BC5u","?","BC7",
+                                        "?","?","?","?","?","?","BC4s","BC5s"};
   ERR("[bc-stream] ml744 decoded total=", total,
       " BC1=", g_bc_stream_ok[1].load(), " BC2=", g_bc_stream_ok[2].load(),
       " BC3=", g_bc_stream_ok[3].load(), " BC4u=", g_bc_stream_ok[4].load(),
@@ -913,6 +949,11 @@ public:
   void
   STDMETHODCALLTYPE
   ClearRenderTargetView(ID3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) override {
+/* dxmt-buffer-rtv-empty: ported from BCD 0.1.1023 tools/patch-dxmt-buffer-rtv.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+    /* madeira-bcd: render target views on a buffer. A null view is ignored, as in DXVK (it was dereferenced). */
+    if (!pRenderTargetView)
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearRenderTargetView(static_cast<D3D11RenderTargetView *>(pRenderTargetView), ColorRGBA);
@@ -1310,7 +1351,10 @@ public:
       D3D11_TEXTURE2D_DESC1 desc;
       ((ID3D11Texture2D1 *)pSrcResource)->GetDesc1(&desc);
       for (auto sub : EnumerateSubresources(desc)) {
-        CopyTexture(TextureCopyCommand(Dst, sub.SubresourceId, 0, 0, 0, Src, sub.SubresourceId, nullptr));
+        if (Dst.PlanarLumaHeight || Src.PlanarLumaHeight)
+          CopyPlanar(Dst, sub.SubresourceId, 0, 0, Src, sub.SubresourceId, nullptr);
+        else
+          CopyTexture(TextureCopyCommand(Dst, sub.SubresourceId, 0, 0, 0, Src, sub.SubresourceId, nullptr));
       }
       break;
     }
@@ -1332,6 +1376,45 @@ public:
       UINT SrcSubresource, const D3D11_BOX *pSrcBox
   ) override {
     CopySubresourceRegion1(pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox, 0);
+  }
+
+  /* NV12 copies move the luma box and the matching chroma box. The box is in
+   * frame (luma) coordinates; source and destination may differ in height, as
+   * when a 1920x1088 decoder surface is cropped to 1920x1080. */
+  void
+  CopyPlanar(
+      BlitObject &Dst, UINT DstSubresource, UINT DstX, UINT DstY, BlitObject &Src, UINT SrcSubresource,
+      const D3D11_BOX *pSrcBox
+  ) {
+    static std::atomic<uint32_t> logged{0};
+    bool log = logged.fetch_add(1) < 24;
+    if (!Dst.PlanarLumaHeight || !Src.PlanarLumaHeight) {
+      if (log)
+        ERR("[nv12] copy dropped: only one side is NV12 (src ", Src.PlanarLumaHeight, " dst ", Dst.PlanarLumaHeight, ")");
+      return;
+    }
+    D3D11_BOX luma = {0, 0, 0, Src.Texture2DDesc.Width, Src.PlanarLumaHeight, 1};
+    if (pSrcBox)
+      luma = *pSrcBox;
+    luma.right = std::min<UINT>(luma.right, Src.Texture2DDesc.Width);
+    luma.bottom = std::min<UINT>(luma.bottom, Src.PlanarLumaHeight);
+    if (log)
+      ERR("[nv12] copy ", Src.Texture2DDesc.Width, "x", Src.PlanarLumaHeight, " -> ", Dst.Texture2DDesc.Width, "x",
+          Dst.PlanarLumaHeight, " box ", luma.left, ",", luma.top, ",", luma.right, ",", luma.bottom, " dst ", DstX,
+          ",", DstY, pSrcBox ? " (box given)" : " (no box)");
+    if (luma.left >= luma.right || luma.top >= luma.bottom)
+      return;
+    if (DstY + (luma.bottom - luma.top) > Dst.PlanarLumaHeight || DstX + (luma.right - luma.left) > Dst.Texture2DDesc.Width) {
+      if (log)
+        ERR("[nv12] copy dropped: does not fit the destination");
+      return;
+    }
+    CopyTexture(TextureCopyCommand(Dst, DstSubresource, DstX, DstY, 0, Src, SrcSubresource, &luma));
+    D3D11_BOX chroma = {luma.left,  Src.PlanarLumaHeight + luma.top / 2,    0,
+                        luma.right, Src.PlanarLumaHeight + luma.bottom / 2, 1};
+    CopyTexture(TextureCopyCommand(
+        Dst, DstSubresource, DstX, Dst.PlanarLumaHeight + DstY / 2, 0, Src, SrcSubresource, &chroma
+    ));
   }
 
   void
@@ -1366,6 +1449,10 @@ public:
     default:
       if (Src.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
         return;
+      if (Dst.PlanarLumaHeight || Src.PlanarLumaHeight) {
+        CopyPlanar(Dst, DstSubresource, DstX, DstY, Src, SrcSubresource, pSrcBox);
+        break;
+      }
       CopyTexture(TextureCopyCommand(Dst, DstSubresource, DstX, DstY, DstZ, Src, SrcSubresource, pSrcBox));
       break;
     }
@@ -1428,6 +1515,18 @@ public:
       ID3D11Resource *pDstResource, UINT DstSubresource, const D3D11_BOX *pDstBox, const void *pSrcData,
       UINT SrcRowPitch, UINT SrcDepthPitch, UINT CopyFlags
   ) override {
+    if (unlikely(DrawCostTraceOn()) && pDstResource) {   /* aau-draw-cost-trace */
+      D3D11_RESOURCE_DIMENSION dc_dim;
+      pDstResource->GetType(&dc_dim);
+      if (dc_dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        D3D11_BUFFER_DESC dc_desc;
+        static_cast<ID3D11Buffer *>(pDstResource)->GetDesc(&dc_desc);
+        const uint64_t dc_bytes = pDstBox ? uint64_t(pDstBox->right - pDstBox->left) : uint64_t(dc_desc.ByteWidth);
+        const bool cb = dc_desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER;
+        (cb ? g_draw_cost.cb_update : g_draw_cost.buf_update).fetch_add(1, std::memory_order_relaxed);
+        (cb ? g_draw_cost.cb_update_bytes : g_draw_cost.buf_update_bytes).fetch_add(dc_bytes, std::memory_order_relaxed);
+      }
+    }
     BCCensusRecordOp(BCCensusFormatOf(pDstResource), 0);  /* ml653 */
     BCStreamReport();  /* ml744 */
     /* Madeira diagnostic (log only, off by default): DXMT_D11_TEX_TRACE=1. First 400 texture
@@ -1497,10 +1596,24 @@ public:
         // So it's legal?
         UNIMPLEMENTED("update buffer: staging");
       } else if (auto bindable = GetResourceCommon(pDstResource)) {
+/* dxmt-update-subresource-staging: ported from BCD 0.1.1023 tools/patch-dxmt-update-subresource-staging.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+        /* madeira-bcd: UpdateSubresource on a staging buffer (night round 2026-11-11, FIFA 23: HPM5D7, KAXT96). Direct3D 11 drops an
+         * update of a resource the GPU cannot reach (Wine's wined3d: "Resource %p is not GPU accessible"). StagingBuffer::buffer() is an
+         * empty Rc (d3d11_resource_staging.cpp); the encoder lambda below dereferenced it on the encode thread (d3d11.dll+0x98818,
+         * `ldr x19,[x8,#8]` with x8 = 0) and the process died with c0000005. A call with a Metal buffer behind it is unchanged. */
+        auto dst_rc = bindable->buffer();
+        static const bool staging_skip_on = env::getEnvVar("DXMT_UPDATE_SUBRESOURCE_STAGING") == "1";   /* off unless 1 */
+        if (!dst_rc && staging_skip_on) {
+          static std::atomic<unsigned> skipped{0};
+          unsigned n = ++skipped;
+          if (n <= 8 || !(n & (n - 1)))
+            ERR("[update-subresource-staging] skipped #", n, ": the destination buffer has no Metal buffer (a STAGING buffer)");
+          return;
+        }
         auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
         staging_buffer.updateContents(offset, pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
-        EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
+        EmitOP([staging_buffer, offset, dst = std::move(dst_rc), copy_offset, copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
@@ -1513,6 +1626,27 @@ public:
       } else {
         UNREACHABLE
       }
+      return;
+    }
+
+    if (Dst.PlanarLumaHeight) {
+      static std::atomic<uint32_t> logged{0};
+      if (logged.fetch_add(1) < 8)
+        ERR("[nv12] update ", Dst.Texture2DDesc.Width, "x", Dst.PlanarLumaHeight, pDstBox ? " with a box" : " whole");
+    }
+    if (Dst.PlanarLumaHeight && pDstBox) {
+      /* The source holds the box's luma rows, then its chroma rows. */
+      if (pDstBox->top >= pDstBox->bottom || pDstBox->bottom > Dst.PlanarLumaHeight)
+        return;
+      D3D11_BOX luma = *pDstBox;
+      D3D11_BOX chroma = luma;
+      chroma.top = Dst.PlanarLumaHeight + luma.top / 2;
+      chroma.bottom = Dst.PlanarLumaHeight + luma.bottom / 2;
+      auto chroma_data = reinterpret_cast<const char *>(pSrcData) + size_t(SrcRowPitch) * (luma.bottom - luma.top);
+      UpdateTexture(TextureUpdateCommand(Dst, DstSubresource, &luma), pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
+      UpdateTexture(
+          TextureUpdateCommand(Dst, DstSubresource, &chroma), chroma_data, SrcRowPitch, SrcDepthPitch, CopyFlags
+      );
       return;
     }
 
@@ -1589,7 +1723,7 @@ public:
       return;
     static unsigned n;
     if (++n <= 8 || (n & 0xfff) == 0)
-      WARN("[idx-align] madeira-bcd #", n, " 16-bit index buffer offset ", offset, " is not a multiple of 4");
+      WARN("[idx-align] madeira-cmp #", n, " 16-bit index buffer offset ", offset, " is not a multiple of 4");
   }
 
   /* madeira-bcd: realigned 16-bit indices -- reserve argument-buffer room for a
@@ -1600,7 +1734,7 @@ public:
     if (enabled < 0) {
       const char *e = getenv("MADEIRA_IDX_REALIGN");
       enabled = !(e && e[0] == '0');
-      WARN("[idx-align] madeira-bcd realign ", enabled ? "on" : "off (MADEIRA_IDX_REALIGN=0)");
+      WARN("[idx-align] madeira-cmp realign ", enabled ? "on" : "off (MADEIRA_IDX_REALIGN=0)");
     }
     if (!enabled || type != WMTIndexTypeUInt16 || !(offset & 3) || !count)
       return 0;
@@ -3653,7 +3787,7 @@ public:
           short_mask |= 1u << slot;
           static unsigned madeira_cb_short_n;
           if (++madeira_cb_short_n <= 24 || (madeira_cb_short_n & 0xffff) == 0)
-            WARN("[cb-short] madeira-bcd #", madeira_cb_short_n, " stage=", unsigned(stage), " cb", slot,
+            WARN("[cb-short] madeira-cmp #", madeira_cb_short_n, " stage=", unsigned(stage), " cb", slot,
                  " declared=", decl[slot], " vec4 bound=", entry.NumConstants, " vec4 shader=",
                  managed_shader->sha1().string().substr(0, 16), " -> zero-padded copy");
         }
@@ -4109,12 +4243,12 @@ public:
           madeira_vb_total++;
           if (o & 3) {
             if (++madeira_vb_odd_off <= 6 || (madeira_vb_odd_off & 0xffff) == 0)
-              WARN("[vb-align] madeira-bcd slot ", slot, " offset ", o, " (not 4-aligned) stride ", st,
+              WARN("[vb-align] madeira-cmp slot ", slot, " offset ", o, " (not 4-aligned) stride ", st,
                    " -- #", madeira_vb_odd_off, " of ", madeira_vb_total, " bindings");
           }
           if (st & 3) {
             if (++madeira_vb_odd_stride <= 6 || (madeira_vb_odd_stride & 0xffff) == 0)
-              WARN("[vb-align] madeira-bcd slot ", slot, " stride ", st, " (not 4-aligned) offset ", o,
+              WARN("[vb-align] madeira-cmp slot ", slot, " stride ", st, " (not 4-aligned) offset ", o,
                    " -- #", madeira_vb_odd_stride, " of ", madeira_vb_total, " bindings");
           }
         }
@@ -4363,6 +4497,16 @@ public:
     return CopyTextureBitcast(std::move(cmd));
   }
 
+  /* MADEIRA (dxmt-bc-astc): copies that would need the BC bytes of a texture whose
+   * storage is ASTC. The RGBA8 storage has no BC bytes either; say so and skip. */
+  static void
+  AstcCopySkipped(const char *what) {
+    static std::atomic<uint32_t> n{0};
+    const uint32_t i = n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (i <= 4 || (i & 1023) == 0)
+      ERR("[bc-astc] copy skipped #", i, ": ", what, " (off: env.MADEIRA_DXMT_BC_ASTC = 0)");
+  }
+
   void
   CopyTextureBitcast(TextureCopyCommand &&cmd) {
     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
@@ -4398,6 +4542,8 @@ public:
         });
         promote_flush = true;
       } else if (auto src = GetTexture(cmd.pSrc)) {
+        if (src->astcStorage())
+          return AstcCopySkipped("readback");
         if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
           InvalidateCurrentPass(true);
           UseCopyDestination(staging_dst);
@@ -4479,8 +4625,10 @@ public:
             return;
           }
           const uint32_t tsz = bc_decode_texel_size(bc_kind);
-          const size_t dec_pitch = (size_t)cmd.SrcSize.width * tsz;
-          const size_t dec_slice = dec_pitch * cmd.SrcSize.height;
+          const bool astc = dst->astcStorage();   /* dxmt-bc-astc: blocks, not texels */
+          const size_t dec_pitch =
+              astc ? (size_t)((cmd.SrcSize.width + 3) / 4) * 16 : (size_t)cmd.SrcSize.width * tsz;
+          const size_t dec_slice = dec_pitch * (astc ? (cmd.SrcSize.height + 3) / 4 : cmd.SrcSize.height);
           std::unique_ptr<uint8_t[]> dec(new (std::nothrow) uint8_t[dec_slice]);
           if (!dec) {
             g_cp_bc_stg_fail.fetch_add(1, std::memory_order_relaxed);
@@ -4490,8 +4638,9 @@ public:
           const size_t src_off = (size_t)cmd.SrcOrigin.z * staging_src->bytesPerImage +
                                  ((size_t)cmd.SrcOrigin.y >> 2) * staging_src->bytesPerRow +
                                  ((size_t)cmd.SrcOrigin.x >> 2) * cmd.SrcFormat.BytesPerTexel;
-          bc_decode_image((const uint8_t *)base + src_off, staging_src->bytesPerRow,
-                          dec.get(), cmd.SrcSize.width, cmd.SrcSize.height, bc_kind);
+          (astc ? bc_to_astc_image : bc_decode_image)(
+              (const uint8_t *)base + src_off, staging_src->bytesPerRow, dec.get(), cmd.SrcSize.width,
+              cmd.SrcSize.height, bc_kind);
 
           SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
           auto [decoded_buffer, decoded_offset] = AllocateStagingBuffer(dec_slice, 16);
@@ -4544,6 +4693,8 @@ public:
           cmd_cptex.origin = cmd.DstOrigin;
         });
       } else if (auto src = GetTexture(cmd.pSrc)) {
+        if (src->astcStorage() != dst->astcStorage())
+          return AstcCopySkipped("copy with an RGBA8-stored texture");
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
@@ -4619,6 +4770,8 @@ public:
         // copy from staging to default
         UNIMPLEMENTED("copy texture: from compressed staging to default");
       } else if (auto src = GetTexture(cmd.pSrc)) {
+        if (src->astcStorage())
+          return AstcCopySkipped("BC blocks read as another format");
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
@@ -4670,6 +4823,8 @@ public:
         // copy from staging to default
         UNIMPLEMENTED("copy texture: from staging to compressed default");
       } else if (auto src = GetTexture(cmd.pSrc)) {
+        if (dst->astcStorage())
+          return AstcCopySkipped("BC blocks written by the GPU");
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
@@ -4915,8 +5070,11 @@ public:
           !device->GetMTLDevice().supportsBCTextureCompression() &&
           cmd.DstSize.width && cmd.DstSize.height) {
         const uint32_t tsz = bc_decode_texel_size(bc_kind);
-        const size_t dec_pitch = (size_t)cmd.DstSize.width * tsz;
-        const size_t dec_slice = dec_pitch * cmd.DstSize.height;
+        const bool astc = dst->astcStorage();   /* dxmt-bc-astc: blocks, not texels */
+        const uint32_t dec_rows = astc ? (cmd.DstSize.height + 3) / 4 : cmd.DstSize.height;
+        const size_t dec_pitch =
+            astc ? (size_t)((cmd.DstSize.width + 3) / 4) * 16 : (size_t)cmd.DstSize.width * tsz;
+        const size_t dec_slice = dec_pitch * dec_rows;
         bc_decoded.reset(new (std::nothrow) uint8_t[dec_slice]);
         if (!bc_decoded) {
           /* ml744: FAIL SAFE. Falling through here would upload the raw block
@@ -4931,14 +5089,15 @@ public:
         }
         {
           PerfTimer _t{g_perf.decode_ns};   /* ml1254 */
-          bc_decode_image((const uint8_t *)pSrcData, SrcRowPitch, bc_decoded.get(),
-                          cmd.DstSize.width, cmd.DstSize.height, bc_kind);
+          (astc ? bc_to_astc_image : bc_decode_image)(
+              (const uint8_t *)pSrcData, SrcRowPitch, bc_decoded.get(), cmd.DstSize.width, cmd.DstSize.height,
+              bc_kind);
         }
         pSrcData = bc_decoded.get();
         SrcRowPitch = (UINT)dec_pitch;
         SrcDepthPitch = (UINT)dec_slice;
         cmd.EffectiveBytesPerRow = (uint32_t)dec_pitch;
-        cmd.EffectiveRows = cmd.DstSize.height;
+        cmd.EffectiveRows = dec_rows;
         g_bc_stream_ok[bc_kind & 15].fetch_add(1, std::memory_order_relaxed);
       }
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;

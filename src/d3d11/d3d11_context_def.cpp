@@ -363,7 +363,8 @@ public:
         WARN("DeferredContext: An occclusion query End() is called without corresponding Begin()");
         return;
       }
-      promote_flush = true;
+      if (!d3d11OcclusionNoFlushEnabled())
+        promote_flush = true;
       EmitST([query_id = building_query->second.second](ArgumentEncodingContext &enc) mutable {
         enc.endVisibilityResultQuery(enc.currentDeferredVisibilityQuery(query_id));
       });

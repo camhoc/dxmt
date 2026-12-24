@@ -1033,7 +1033,7 @@ public:
         Logger::info(std::format(
             "[FRAME_STATS] #{} cmdbufs={} commit_avg={:.2f}ms sync_cnt={} sync_avg={:.2f}ms "
             "event_stall_max={} latency_avg={:.2f}ms enc_prep={:.2f}ms enc_flush={:.2f}ms "
-            "drawable_block={:.2f}ms renderpass={}+{} clear={}+{}",
+            "drawable_block={:.2f}ms renderpass={}+{} clear={}+{} argbuf-split={} argbuf-merged={} compute={}+{}",
             madeira_stats_frame, frame.command_buffer_count,
             average.commit_interval.count() / 1000000.0,
             frame.sync_count,
@@ -1044,7 +1044,12 @@ public:
             average.encode_flush_interval.count() / 1000000.0,
             average.drawable_blocking_interval.count() / 1000000.0,
             frame.render_pass_count - frame.render_pass_optimized, frame.render_pass_optimized,
-            frame.clear_pass_count - frame.clear_pass_optimized, frame.clear_pass_optimized));
+            frame.clear_pass_count - frame.clear_pass_optimized, frame.clear_pass_optimized,
+            frame.render_pass_argbuf_split, frame.render_pass_argbuf_merged,
+            /* pass-merge-compute-1: compute encoders left separate + merged away */
+            frame.compute_pass_count >= frame.compute_pass_merged
+                ? frame.compute_pass_count - frame.compute_pass_merged : 0u,
+            frame.compute_pass_merged));
       }
     }
     {

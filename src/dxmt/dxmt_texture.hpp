@@ -61,6 +61,9 @@ struct TextureViewDescriptor {
       WMTTextureSwizzleBlue,
       WMTTextureSwizzleAlpha,
   };
+  /* NV12 (planar video): 0 = the whole buffer (luma rows, then chroma rows),
+   * 1 = luma plane, 2 = interleaved chroma plane. Part of the view identity. */
+  uint8_t plane = 0;
 };
 
 inline bool
@@ -250,6 +253,10 @@ public:
    * INDEX shifts -- extents and pitches computed from the logical descriptor stay
    * correct. */
   uint32_t mipBias() const { return mip_bias_; }
+  /* MADEIRA (dxmt-bc-astc): this BC texture is stored as ASTC 4x4, not RGBA8, on a
+   * GPU without BC. pixelFormat() stays the BC format, as it does for RGBA8. */
+  bool astcStorage() const { return astc_storage_; }
+  void setAstcStorage(bool on) { astc_storage_ = on; }
   void setMipBias(uint32_t bias) { mip_bias_ = bias; }
   /* ml1252: PHYSICAL levels a mipClampBC copy could not fill (its source level
    * was clamped away). Bit n = level n, any slice. Sampling skips a lost level
@@ -376,15 +383,27 @@ public:
 
   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
 
+  /* NV12: a buffer-backed R8 texture holding `luma_height` luma rows followed
+   * by luma_height / 2 rows of interleaved chroma. */
+  void setPlanarLumaHeight(uint32_t luma_height) { planar_luma_height_ = luma_height; }
+  uint32_t planarLumaHeight() const { return planar_luma_height_; }
+  unsigned bytesPerRow() const { return bytes_per_row_; }
+  WMTTextureInfo planeInfo(uint8_t plane, WMTPixelFormat format) const;
+  uint64_t planeOffset(uint8_t plane) const {
+    return plane == 2 ? uint64_t(bytes_per_row_) * planar_luma_height_ : 0;
+  }
+
 private:
   void prepareAllocationViews(TextureAllocation* allocation);
 
   WMTTextureInfo info_ = {};
   uint32_t mip_bias_ = 0;          /* ml745, see mipBias() */
+  bool astc_storage_ = false;      /* dxmt-bc-astc, see astcStorage() */
   std::atomic<uint32_t> lost_levels_{0}; /* ml1252, see lostLevels() */
   std::atomic<uint32_t> level_gen_[16] = {}; /* ml1256, see levelGen() */
   unsigned bytes_per_image_ = 0;
   unsigned bytes_per_row_ = 0;
+  uint32_t planar_luma_height_ = 0;
 
   Rc<TextureAllocation> current_;
   uint32_t version_ = 0;

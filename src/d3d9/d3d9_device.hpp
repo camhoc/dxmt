@@ -1083,7 +1083,9 @@ private:
   // reads (MTLD3D9IndexBuffer::refreshRange): an empty range for a draw that
   // reads none (non-indexed, or with an index buffer of its own); the default
   // refreshes the whole buffer, as every draw did before.
-  D3D9DrawCapture BuildDrawCapture(UINT ib_begin = 0, UINT ib_end = UINT_MAX);
+  // vb_start / vb_count (DXMT_D9_VB_RANGE): the vertices a non-indexed draw reads of every bound stream;
+  // a count of 0 (every other draw) keeps the whole-mirror refresh of every vertex buffer.
+  D3D9DrawCapture BuildDrawCapture(UINT ib_begin = 0, UINT ib_end = UINT_MAX, UINT vb_start = 0, UINT vb_count = 0);
 
   // Op-stream queue helpers. QueueBatchedDraw appends to m_pendingDraws
   // *and* records its position in m_pendingOps; QueueBlitOp does the

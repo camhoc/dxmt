@@ -18,6 +18,7 @@
  */
 
 #include "com/com_pointer.hpp"
+#include "dxmt_nv12.hpp"
 #include <mutex>
 #include <unordered_map>
 #include "d3d11_device.hpp"
@@ -285,7 +286,13 @@ public:
     if (!texture)
       return E_FAIL;
     auto desc = this->desc;
-    Com<DeviceTexture> opened = ref(new DeviceTexture(&desc, std::move(texture), pDevice));
+    Com<DeviceTexture> opened;
+    if (this->keyed_mutex_ && this->keyed_mutex_->isLocal()) {
+      auto keyed_mutex = this->keyed_mutex_->openLocal();
+      opened = ref(new DeviceTexture(&desc, std::move(texture), std::move(keyed_mutex), pDevice));
+    } else {
+      opened = ref(new DeviceTexture(&desc, std::move(texture), pDevice));
+    }
     opened->SetMipBias(mip_bias_);
     return opened->QueryInterface(riid, ppTexture);
   }
@@ -306,8 +313,43 @@ public:
   Rc<DynamicLinearTexture> dynamicLinearTexture(UINT*, UINT*) final { return {}; };
   Rc<DynamicBuffer> dynamicTexture(UINT , UINT *, UINT *) final { return {}; };
 
+  /* NV12 plane views (Direct3D 11 planar rules): an R8 view reads luma, an
+   * R8G8 view reads the interleaved chroma. */
+  HRESULT CreateNV12ShaderResourceView(
+      const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D11ShaderResourceView1 **ppView
+  ) {
+    if (!pDesc || pDesc->ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D)
+      return E_INVALIDARG;
+    TextureViewDescriptor descriptor;
+    descriptor.type = WMTTextureType2D;
+    switch (pDesc->Format) {
+    case DXGI_FORMAT_R8_UNORM: descriptor.format = WMTPixelFormatR8Unorm; descriptor.plane = 1; break;
+    case DXGI_FORMAT_R8_UINT: descriptor.format = WMTPixelFormatR8Uint; descriptor.plane = 1; break;
+    case DXGI_FORMAT_R8G8_UNORM: descriptor.format = WMTPixelFormatRG8Unorm; descriptor.plane = 2; break;
+    case DXGI_FORMAT_R8G8_UINT: descriptor.format = WMTPixelFormatRG8Uint; descriptor.plane = 2; break;
+    default:
+      ERR("[nv12] unsupported view format ", (uint32_t)pDesc->Format);
+      return E_INVALIDARG;
+    }
+    if (!ppView)
+      return S_FALSE;
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1) < 24)
+      ERR("[nv12] shader view of plane ", (uint32_t)descriptor.plane, " of a ", this->desc.Width, "x", this->desc.Height,
+          " texture, misc ", this->desc.MiscFlags);
+    auto desc = *pDesc;
+    desc.Texture2D.MostDetailedMip = 0;
+    desc.Texture2D.MipLevels = 1;
+    *ppView = ref(new TextureSRV(descriptor, &desc, this, this->m_parent));
+    return S_OK;
+  }
+
   HRESULT STDMETHODCALLTYPE CreateRenderTargetView(const D3D11_RENDER_TARGET_VIEW_DESC1 *pDesc,
                                  ID3D11RenderTargetView1 **ppView) override {
+    if (this->texture_->planarLumaHeight()) {
+      ERR("[nv12] render target views of video textures are not supported");
+      return E_INVALIDARG;
+    }
     D3D11_RENDER_TARGET_VIEW_DESC1 finalDesc;
     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
                                                     &finalDesc))) {
@@ -366,6 +408,10 @@ public:
   STDMETHODCALLTYPE
   CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc,
                            ID3D11ShaderResourceView1 **ppView) override {
+    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE2D_DESC1>) {
+      if (this->texture_->planarLumaHeight())
+        return CreateNV12ShaderResourceView(pDesc, ppView);
+    }
     D3D11_SHADER_RESOURCE_VIEW_DESC1 finalDesc;
     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
                                                     &finalDesc))) {
@@ -424,6 +470,8 @@ public:
   STDMETHODCALLTYPE
   CreateUnorderedAccessView(const D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pDesc,
                             ID3D11UnorderedAccessView1 **ppView) override {
+    if (this->texture_->planarLumaHeight())
+      return E_INVALIDARG;
     D3D11_UNORDERED_ACCESS_VIEW_DESC1 finalDesc;
     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
                                                     &finalDesc))) {
@@ -534,6 +582,13 @@ struct SharedResourceData {
 
 /* ml675: BC formats DXGI-wise. Kept local -- the census copy in d3d11_device.cpp
  * lives in an anonymous namespace and is not linkable from here. */
+/* dxmt-bc-astc: the BC formats that become RGBA8 without BC support. BC4 and BC5
+ * become R8 and RG8, which ASTC does not beat by as much. */
+static inline bool bc_astc_kind(WMTPixelFormat f) {
+  const int k = bc_decode_kind((WMTPixelFormat)ORIGINAL_FORMAT(f));
+  return k == 1 || k == 2 || k == 3 || k == 7;
+}
+
 static inline bool IsBCFormatForClamp(uint32_t f) {
   return (f >= 70 && f <= 84) ||    /* BC1..BC5 incl. typeless/sRGB */
          (f >= 94 && f <= 99);      /* BC6H, BC7 */
@@ -641,6 +696,47 @@ MipClampAutoBias(uint32_t width, uint32_t height, uint32_t mip_levels) {
   return bias;
 }
 
+/* NV12 video frames: a buffer-backed texture (see the descriptor code), shared
+ * only inside the process, which is where Media Foundation and the game live. */
+static HRESULT
+CreateNV12DeviceTexture(
+    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &desc, const WMTTextureInfo &info,
+    const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture2D1 **ppTexture
+) {
+  uint32_t bytes_per_row, bytes_per_image, bytes_per_slice;
+  if (FAILED(GetLinearTextureLayout(pDevice, desc, 0, bytes_per_row, bytes_per_image, bytes_per_slice)))
+    return E_FAIL;
+  auto texture = Rc<Texture>(new Texture(bytes_per_image, bytes_per_row, info, pDevice->GetMTLDevice()));
+  texture->setPlanarLumaHeight(desc.Height);
+  Flags<TextureAllocationFlag> flags;
+  flags.set(TextureAllocationFlag::ShaderReadonly);
+  texture->rename(texture->allocate(flags));
+
+  auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
+  if (pInitialData)
+    initializer.initWithData(
+        texture.ptr(), texture->current(), 0, 0, pInitialData->pSysMem, pInitialData->SysMemPitch,
+        pInitialData->SysMemSlicePitch, 0
+    );
+  else
+    initializer.initWithZero(texture.ptr(), texture->current(), 0, 0);
+
+  auto local_desc = desc;
+  Rc<KeyedMutex> keyed_mutex = {};
+  if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+    keyed_mutex = KeyedMutex::createLocal(pDevice->GetMTLDevice());
+  DeviceTexture<tag_texture_2d> *tex;
+  if (keyed_mutex)
+    tex = ref(new DeviceTexture<tag_texture_2d>(&local_desc, std::move(texture), std::move(keyed_mutex), pDevice));
+  else
+    tex = ref(new DeviceTexture<tag_texture_2d>(&local_desc, std::move(texture), pDevice));
+  if ((desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)) &&
+      !(desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
+    tex->ShareLocally();
+  *ppTexture = reinterpret_cast<ID3D11Texture2D1 *>(tex);
+  return S_OK;
+}
+
 template <typename tag>
 HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
@@ -650,6 +746,10 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   typename tag::DESC1 finalDesc;
   if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &info))) {
     return E_INVALIDARG;
+  }
+  if constexpr (std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
+    if (finalDesc.Format == DXGI_FORMAT_NV12)
+      return CreateNV12DeviceTexture(pDevice, finalDesc, info, pInitialData, ppTexture);
   }
 
   /* ---- ml675: PHYSICAL mip clamp, decided here rather than in the device ----
@@ -665,6 +765,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
    * Eligibility and the clamp amount are computed from the normalised LOGICAL
    * descriptor; only `info` and the upload loop see reduced numbers. */
   uint32_t mip_bias = 0;
+  bool astc_storage = false;       /* dxmt-bc-astc */
   typename tag::DESC1 physDesc = finalDesc;
   if constexpr (std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
     static int cached_clamp = -1;
@@ -689,7 +790,18 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
      * business losing levels behind the application's back. */
     const bool auto_misc_ok =
         !(finalDesc.MiscFlags & ~(UINT)(D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_RESOURCE_CLAMP));
-    if (eligible && cached_clamp) {
+    /* MADEIRA (dxmt-bc-astc): a BC texture that is only ever sampled is stored as
+     * ASTC 4x4 on a GPU without BC, a quarter of RGBA8. A quarter is also what the
+     * mip clamp aims for, so the automatic clamp is not applied on top; an explicit
+     * d3d11.mipClampBC keeps the RGBA8 path its refill code works on. */
+    astc_storage = !cached_clamp && bc_astc_requested() && bc_astc_kind(info.pixel_format) &&
+                   (finalDesc.Usage == D3D11_USAGE_DEFAULT || finalDesc.Usage == D3D11_USAGE_IMMUTABLE) &&
+                   finalDesc.BindFlags == D3D11_BIND_SHADER_RESOURCE && !finalDesc.CPUAccessFlags &&
+                   finalDesc.SampleDesc.Count <= 1 && auto_misc_ok &&
+                   !pDevice->GetMTLDevice().supportsBCTextureCompression();
+    if (astc_storage) {
+      /* no clamp */
+    } else if (eligible && cached_clamp) {
       mip_bias = mip_clamp::ClampBias((uint32_t)cached_clamp, finalDesc.Width, finalDesc.Height,
                                       finalDesc.MipLevels, false);
       if (mip_bias) {
@@ -720,6 +832,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   /* ml745: the immediate context resolves streamed uploads through the dxmt
    * Texture, not the D3D wrapper, so the bias must be visible there too. */
   texture->setMipBias(mip_bias);
+  texture->setAstcStorage(astc_storage);   /* before the first allocate() */
 
   MTL_DXGI_FORMAT_DESC format_desc;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
@@ -795,7 +908,12 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
       static bool said = false;
       if (!said) { said = true; ERR("DeviceTexture: cannot register a shared texture's mach port; sharing it within the process"); }
       initialize(std::move(allocation));
-      auto *tex = ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice));
+      /* The keyed mutex of such a texture lives in the process as well. */
+      Rc<KeyedMutex> local_mutex = {};
+      if (Nv12Enabled() && (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
+        local_mutex = KeyedMutex::createLocal(pDevice->GetMTLDevice());
+      auto *tex = local_mutex ? ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(local_mutex), pDevice))
+                              : ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice));
       tex->SetMipBias(mip_bias);
       if (!(finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
         tex->ShareLocally();

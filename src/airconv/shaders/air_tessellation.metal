@@ -1,3 +1,4 @@
+// madeira-wsl: 4-arg atomics (__METAL_MEMORY_FLAGS_NONE__ not passed)
 #include <metal_stdlib>
 
 using namespace metal;

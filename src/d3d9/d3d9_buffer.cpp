@@ -9,6 +9,7 @@
 
 #include "d3d9_census.hpp"
 #include "util_env.hpp"
+#include "d3d9_vb_range.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -99,6 +100,24 @@ noteIndexRangeStore(IndexRangeStats &stats, uint64_t stored, uint64_t whole) {
 
 IndexRangeStats g_indexRangeStats;
 
+// MTLD3D9VertexBuffer::refreshRange (DXMT_D9_VB_RANGE, from BCD): the same counts, logged the same way.
+IndexRangeStats g_vertexRangeStats;
+
+void
+noteVertexRangeStore(uint64_t stored, uint64_t whole) {
+  IndexRangeStats &stats = g_vertexRangeStats;
+  ++stats.stores;
+  stats.stored += stored;
+  stats.whole += whole;
+  if (stats.stores != 1 && stats.stores != 4096 && (stats.stores & ((1u << 18) - 1)) != 0)
+    return;
+  Logger::info(
+      "[d3d9-vertex-range] " + std::to_string(stats.stores) + " vertex stores, " + std::to_string(stats.stored >> 10) +
+      " KB stored where the whole-buffer refresh would have stored " + std::to_string(stats.whole >> 10) + " KB, " +
+      std::to_string(stats.renames) + " renames (DXMT_D9_VB_RANGE)"
+  );
+}
+
 // A direct-mapped buffer's allocations keep the default CPU cache mode rather
 // than write-combined: the application may read what it locked, and
 // ProcessVertices and the strip and fan index scans read it too
@@ -139,6 +158,17 @@ lockDirect(
 }
 
 } // namespace
+
+// The vertex-buffer range refresh (d3d9_vb_range.hpp): off unless DXMT_D9_VB_RANGE=1. Read once and said once.
+bool
+d9vb::rangeRefreshEnabled() {
+  static const bool enabled = [] {
+    const bool on = env::getEnvVar("DXMT_D9_VB_RANGE") == "1";
+    Logger::info(std::string("[d3d9-vertex-range] ") + (on ? "on (DXMT_D9_VB_RANGE=1)" : "off"));
+    return on;
+  }();
+  return enabled;
+}
 
 MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(
     MTLD3D9Device *device, UINT size, DWORD usage, DWORD fvf, D3DPOOL pool, void *host_ptr, Rc<dxmt::Buffer> dxmt_buffer
@@ -268,6 +298,89 @@ MTLD3D9VertexBuffer::refreshWholeMirror() {
   // Still mapped means the application can write more before the next draw
   // without telling us, so the cache cannot be declared current yet.
   m_dirty = m_writeLocked;
+  // refreshRange: the fresh allocation holds the whole mirror, and no draw has read it yet.
+  m_renameDue = m_renameEachStore;
+  m_currentBegin = 0;
+  m_currentEnd = m_writeLocked ? 0 : m_size;
+}
+
+// MTLD3D9IndexBuffer::renameBeforeStore, for the vertex buffer.
+bool
+MTLD3D9VertexBuffer::renameBeforeStore() {
+  if (SUCCEEDED(renameDynamicBuffer(
+          m_device, m_dynamic.ptr(), m_device->m_currentCmdSeq,
+          m_device->m_cachedSignaled.load(std::memory_order_acquire)
+      )))
+    return true;
+  if (m_device->drainForDynamicRename()) {
+    if (FAILED(renameDynamicBuffer(
+            m_device, m_dynamic.ptr(), m_device->m_currentCmdSeq,
+            m_device->m_cachedSignaled.load(std::memory_order_acquire)
+        )))
+      m_device->noteRenameInPlace();
+    return true;
+  }
+  static bool warned = false;
+  if (!warned) {
+    warned = true;
+    Logger::warn("d3d9: out of video memory refreshing a dynamic buffer; the draw reads stale contents");
+  }
+  return false;
+}
+
+// DXMT_D9_VB_RANGE (from BCD: Resident Evil 4 (2005) locks one dynamic vertex buffer about 210 times a frame, a few bytes each,
+// and every draw after a lock copied the whole ~3.8 MB mirror: 4 FPS). A non-indexed draw stores only the vertices it reads of
+// this stream (d3d9_vb_range.hpp decides which streams can be trusted with a range). The steps, and the reasons they are as
+// safe as refreshWholeMirror, are MTLD3D9IndexBuffer::refreshRange's, unchanged.
+void
+MTLD3D9VertexBuffer::refreshRange(UINT begin, UINT end) {
+  if (!m_dirty || m_direct || !m_hostPtr)
+    return;
+  end = std::min(end, m_size);
+  if (begin >= end)
+    return;
+  if (!m_writeLocked && begin >= m_currentBegin && end <= m_currentEnd)
+    return;
+  if (m_renameDue) {
+    if (!renameBeforeStore())
+      return;
+    ++g_vertexRangeStats.renames;
+    m_renameDue = m_renameEachStore;
+    m_currentBegin = m_currentEnd = 0;
+  }
+  UINT lo = begin, hi = end;
+  bool grow = m_currentBegin < m_currentEnd && !m_writeLocked;
+  if (grow) {
+    const UINT gap = begin > m_currentEnd ? begin - m_currentEnd : (m_currentBegin > end ? m_currentBegin - end : 0);
+    grow = gap <= end - begin;
+  }
+  const uint32_t sub = m_dynamic->immediateSuballocation();
+  const char *mirror = static_cast<const char *>(m_hostPtr);
+  uint64_t stored = 0;
+  if (grow) {
+    lo = std::min(begin, m_currentBegin);
+    hi = std::max(end, m_currentEnd);
+    if (lo < m_currentBegin) {
+      m_dynamic->immediateName()->updateContents(lo, mirror + lo, m_currentBegin - lo, sub);
+      stored += m_currentBegin - lo;
+    }
+    if (hi > m_currentEnd) {
+      m_dynamic->immediateName()->updateContents(m_currentEnd, mirror + m_currentEnd, hi - m_currentEnd, sub);
+      stored += hi - m_currentEnd;
+    }
+  } else {
+    m_dynamic->immediateName()->updateContents(begin, mirror + begin, end - begin, sub);
+    stored = end - begin;
+  }
+  noteVertexRangeStore(stored, m_size);
+  if (m_writeLocked)
+    return;
+  if (grow || hi - lo >= m_currentEnd - m_currentBegin) {
+    m_currentBegin = lo;
+    m_currentEnd = hi;
+  }
+  if (m_currentBegin == 0 && m_currentEnd == m_size)
+    m_dirty = false;
 }
 
 void
@@ -440,6 +553,12 @@ MTLD3D9VertexBuffer::Lock(UINT OffsetToLock, UINT SizeToLock, void **ppbData, DW
   if (buffer_lock_updates_dirty(Flags)) {
     m_dirty = true;
     m_writeLocked = true;
+    // refreshRange (DXMT_D9_VB_RANGE): as MTLD3D9IndexBuffer::Lock.
+    m_currentBegin = m_currentEnd = 0;
+    if (!(Flags & D3DLOCK_NOOVERWRITE)) {
+      m_renameDue = true;
+      m_renameEachStore = true;
+    }
   }
   m_lockCount.increment();
   *ppbData = static_cast<char *>(m_hostPtr) + OffsetToLock;
@@ -454,8 +573,10 @@ MTLD3D9VertexBuffer::Unlock() {
   // refreshes it, because an application may still be writing through the
   // pointer it was handed: a lock is advisory about its extent and about its
   // lifetime both, so anything finalised at Unlock can already be stale.
-  if (m_lockCount.decrement() == 0)
+  if (m_lockCount.decrement() == 0) {
     m_writeLocked = false;
+    m_renameEachStore = false;   // refreshRange: no lock without NOOVERWRITE is held any more
+  }
   return D3D_OK;
 }
 

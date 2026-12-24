@@ -43,10 +43,13 @@ struct FrameStatistics {
   clock::duration commit_interval{};
   uint32_t render_pass_count = 0;
   uint32_t render_pass_optimized = 0;
+  uint32_t render_pass_argbuf_split = 0;  /* pass-merge-argbuf-1 */
+  uint32_t render_pass_argbuf_merged = 0; /* pass-merge-argbuf-1 */
   uint32_t clear_pass_count = 0;
   uint32_t clear_pass_optimized = 0;
   uint32_t resolve_pass_optimized = 0;
   uint32_t compute_pass_count = 0;
+  uint32_t compute_pass_merged = 0; /* pass-merge-compute-1 */
   uint32_t blit_pass_count = 0;
   uint32_t event_stall = 0;
   uint32_t latency = 0;
@@ -65,10 +68,13 @@ struct FrameStatistics {
     commit_interval = {};
     render_pass_count = 0;
     render_pass_optimized = 0;
+    render_pass_argbuf_split = 0;
+    render_pass_argbuf_merged = 0;
     clear_pass_count = 0;
     clear_pass_optimized = 0;
     resolve_pass_optimized = 0;
     compute_pass_count = 0;
+    compute_pass_merged = 0;
     blit_pass_count = 0;
     event_stall = 0;
     latency = 0;

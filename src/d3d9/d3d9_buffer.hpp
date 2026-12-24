@@ -82,6 +82,11 @@ public:
   // also what lets the copy be hoisted ahead of a render pass instead of
   // splitting one.
   void refreshWholeMirror();
+  // DXMT_D9_VB_RANGE=1 (from BCD; off by default): bring only the bytes [begin, end) of the current
+  // allocation up to date, the vertices one non-indexed draw reads of this stream (d3d9_vb_range.hpp).
+  // The same model as MTLD3D9IndexBuffer::refreshRange; see its definition for why it is as safe as
+  // refreshWholeMirror.
+  void refreshRange(UINT begin, UINT end);
   // Raw access to the owning device: same rationale as
   // MTLD3D9Surface / MTLD3D9Texture: SetStreamSource's cross-device
   // check needs identity, not a public ref, on a hot path.
@@ -124,6 +129,13 @@ private:
   // See MTLD3D9VertexBuffer::m_dirty and ::m_writeLocked.
   bool m_dirty = false;
   bool m_writeLocked = false;
+  // refreshRange only (DXMT_D9_VB_RANGE): see MTLD3D9IndexBuffer::m_renameDue, ::m_renameEachStore,
+  // ::m_currentBegin / ::m_currentEnd and ::renameBeforeStore.
+  bool m_renameDue = false;
+  bool m_renameEachStore = false;
+  UINT m_currentBegin = 0;
+  UINT m_currentEnd = 0;
+  bool renameBeforeStore();
   // Lock hands out the allocation draws read, not the mirror
   // (d3d9_buffer_map.hpp, direct mapping): a DEFAULT + DYNAMIC buffer in a
   // 64-bit guest. There is then no mirror and nothing to refresh.

@@ -26,6 +26,30 @@
 
 namespace dxmt {
 
+/* MADEIRA (dxmt-bc-astc): the Metal format of a BC format stored as ASTC 4x4.
+ * Swizzle bits (WMTPixelFormatCustomSwizzle) are kept. */
+static WMTPixelFormat
+AstcStorageFormat(WMTPixelFormat format) {
+  WMTPixelFormat astc;
+  switch (ORIGINAL_FORMAT(format)) {
+  case WMTPixelFormatBC1_RGBA:
+  case WMTPixelFormatBC2_RGBA:
+  case WMTPixelFormatBC3_RGBA:
+  case WMTPixelFormatBC7_RGBAUnorm:
+    astc = WMTPixelFormatASTC_4x4_LDR;
+    break;
+  case WMTPixelFormatBC1_RGBA_sRGB:
+  case WMTPixelFormatBC2_RGBA_sRGB:
+  case WMTPixelFormatBC3_RGBA_sRGB:
+  case WMTPixelFormatBC7_RGBAUnorm_sRGB:
+    astc = WMTPixelFormatASTC_4x4_sRGB;
+    break;
+  default:
+    return format;
+  }
+  return (WMTPixelFormat)((unsigned)astc | ((unsigned)format & (unsigned)WMTPixelFormatCustomSwizzle));
+}
+
 
 void
 TextureView::incRef() {
@@ -48,6 +72,13 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
     gpuResourceID(0),
     allocation(allocation),
     key(descriptor, index, allocation->descriptor->miplevelCount()) {
+  if (descriptor.plane) {
+    auto tex = allocation->descriptor;
+    WMTTextureInfo info = tex->planeInfo(descriptor.plane, descriptor.format);
+    texture = allocation->buffer().newTexture(info, tex->planeOffset(descriptor.plane), tex->bytesPerRow());
+    gpuResourceID = info.gpu_resource_id;
+    return;
+  }
   auto parent = allocation->texture();
   /* Playport: a view that changes the pixel format of a texture made without
    * pixelFormatView (a colour typeless family, see
@@ -67,7 +98,7 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
     }
   }
   texture = parent.newTextureView(
-      descriptor.format, descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
+      allocation->descriptor->astcStorage() ? AstcStorageFormat(descriptor.format) : descriptor.format, descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
       descriptor.firstArraySlice, descriptor.arraySize, descriptor.swizzle, gpuResourceID
   );
 }
@@ -146,11 +177,31 @@ Texture::createView(TextureViewDescriptor const &descriptor) {
       continue;
     if (!SwizzleEqual(viewDescriptors_[i].swizzle, descriptor.swizzle))
       continue;
+    if (viewDescriptors_[i].plane != descriptor.plane)
+      continue;
     return TextureViewKey(descriptor, i, info_.mipmap_level_count);
   }
   viewDescriptors_.push_back(descriptor);
   version_ = version_ + 1;
   return TextureViewKey(descriptor, i, info_.mipmap_level_count);
+}
+
+WMTTextureInfo
+Texture::planeInfo(uint8_t plane, WMTPixelFormat format) const {
+  WMTTextureInfo info = info_;
+  info.pixel_format = format;
+  info.type = WMTTextureType2D;
+  info.width = plane == 2 ? info_.width / 2 : info_.width;
+  info.height = plane == 2 ? planar_luma_height_ / 2 : planar_luma_height_;
+  info.depth = 1;
+  info.array_length = 1;
+  info.mipmap_level_count = 1;
+  info.sample_count = 1;
+  info.usage = WMTTextureUsageShaderRead;
+  info.options = WMTResourceHazardTrackingModeUntracked; /* as the buffer in allocate() */
+  info.mach_port = 0;
+  info.gpu_resource_id = 0;
+  return info;
 }
 
 Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device) :
@@ -223,6 +274,8 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     mem_census_add(MEMOWN_TEX_LINEAR, ta->census_bytes_);
     return ta;
   }
+  if (astc_storage_)
+    info.pixel_format = AstcStorageFormat(info.pixel_format);   /* dxmt-bc-astc */
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
   auto *ta = new TextureAllocation(this, std::move(texture), info, flags);
   ta->census_owner_ = MEMOWN_TEX_PRIVATE;                  /* ml677 */
@@ -280,8 +333,23 @@ Texture::shareTo(WMT::Device device) {
   auto source = current_.ptr();
   if (!source || !source->texture())
     return nullptr;
+  if (planar_luma_height_) {
+    /* Both devices share one Metal device, so the opened texture is a second
+     * set of views over the same buffer. */
+    Rc<Texture> planar = new Texture(bytes_per_image_, bytes_per_row_, info_, device);
+    planar->planar_luma_height_ = planar_luma_height_;
+    WMTTextureInfo plane_info = info_;
+    plane_info.options = WMTResourceHazardTrackingModeUntracked;
+    plane_info.mach_port = 0;
+    planar->rename(new TextureAllocation(
+        planar.ptr(), WMT::Reference<WMT::Buffer>(source->buffer()), source->mappedMemory, plane_info, bytes_per_row_,
+        source->flags()
+    ));
+    return planar;
+  }
   Rc<Texture> texture = new Texture(info_, device);
   texture->mip_bias_ = mip_bias_;
+  texture->astc_storage_ = astc_storage_;
   WMTTextureInfo info = info_;
   info.gpu_resource_id = source->gpuResourceID;
   info.mach_port = 0;

@@ -25,6 +25,11 @@
 #include <mutex>
 #include "dxmt_mem_census.hpp"
 #include "dxmt_bcn.hpp"
+#include "dxmt_astc.hpp"
+#include "thread.hpp"
+#include <atomic>
+#include <chrono>
+#include <vector>
 #include "util_madeira_switch.hpp"
 
 namespace dxmt {
@@ -205,6 +210,13 @@ ResourceInitializer::initWithZero(
 
   bool is_3d_tex = texture->textureType() == WMTTextureType3D;
   size_t texel_size = MTLGetTexelSize(texture->pixelFormat());
+  if (texture->astcStorage()) {
+    /* dxmt-bc-astc: sixteen zero bytes are not a valid ASTC block (it samples as
+     * magenta). Upload what an all-zero BC level decodes to instead. */
+    const size_t pitch = (size_t)((width_sub + 3) / 4) * texel_size;
+    std::vector<uint8_t> zero_blocks(pitch * ((height_sub + 3) / 4), 0);
+    return initWithData(texture, allocation, slice, level, zero_blocks.data(), pitch, zero_blocks.size(), 0);
+  }
   /* ml1251: on a GPU without BC the Metal texture is PHYSICALLY uncompressed
    * (remap_unsupported_bc), so the zero fill must be laid out in that format,
    * exactly as initWithData does for real data. With the BC layout a BC3
@@ -489,6 +501,85 @@ int bc_decode_kind(enum WMTPixelFormat f) {
 
 /* ===================== end ml654 BC1/BC3 -> RGBA8 DECODE ==================== */
 
+/* ===================== MADEIRA (dxmt-bc-astc) ================================
+ * RGBA8 storage of BC textures is what fills the memory of a 6 GB iPhone: Slime
+ * Rancher on an iPhone 12 Pro Max held 504 MB of BC1/BC3/BC7 textures, about
+ * 2.4 GB as RGBA8 and about 0.6 GB as ASTC 4x4, against a 4096 MB limit. */
+bool bc_astc_requested() {
+  static const bool on = [] {
+    const std::string v = env::getEnvVar("MADEIRA_DXMT_BC_ASTC");
+    const bool set = !v.empty() && v != "0";
+    if (set)
+      ERR("[bc-astc] on: BC1/BC2/BC3/BC7 textures are stored as ASTC 4x4 on a GPU without BC "
+          "(off: env.MADEIRA_DXMT_BC_ASTC = 0)");
+    return set;
+  }();
+  return on;
+}
+
+static void bc_to_astc_rows(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t bx_n,
+                            uint32_t by0, uint32_t by1, int kind) {
+  const uint32_t blk_bytes = bcn_block_bytes(kind);
+  uint8_t px[64];
+  for (uint32_t by = by0; by < by1; by++) {
+    const uint8_t *b = src + (size_t)by * src_pitch;
+    uint8_t *o = dst + (size_t)by * bx_n * 16;
+    for (uint32_t bx = 0; bx < bx_n; bx++, b += blk_bytes, o += 16) {
+      if (kind == 1) {
+        if (astc::encode_color_direct(b, true, 255, o))
+          continue;
+        bcn_bc1_block(b, px, /*punchthrough=*/true);
+      } else if (kind == 7) {
+        bcn_bc7_block(b, px);
+      } else {
+        if (kind == 3)
+          bcn_bc3_block(b, px);
+        else
+          bcn_bc2_block(b, px);
+        bool flat = true;
+        for (int t = 1; t < 16 && flat; t++)
+          flat = px[4 * t + 3] == px[3];
+        if (flat && astc::encode_color_direct(b + 8, false, px[3], o))
+          continue;
+      }
+      astc::encode_texels(px, o);
+    }
+  }
+}
+
+void bc_to_astc_image(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t width,
+                      uint32_t height, int kind) {
+  const uint32_t bx_n = (width + 3) / 4, by_n = (height + 3) / 4;
+  const uint64_t blocks = (uint64_t)bx_n * by_n;
+  static std::atomic<uint64_t> s_blocks{0}, s_ns{0}, s_images{0};
+  const auto t0 = std::chrono::steady_clock::now();
+  /* BC1 blocks map directly and are several times cheaper than the others. */
+  const uint64_t per_thread = kind == 1 ? 65536 : 4096;
+  const uint32_t helpers = (uint32_t)std::min<uint64_t>(3, blocks / per_thread);
+  if (!helpers) {
+    bc_to_astc_rows(src, src_pitch, dst, bx_n, 0, by_n, kind);
+  } else {
+    std::atomic<uint32_t> next{0};
+    auto work = [&] {
+      for (uint32_t r; (r = next.fetch_add(8, std::memory_order_relaxed)) < by_n;)
+        bc_to_astc_rows(src, src_pitch, dst, bx_n, r, std::min(r + 8, by_n), kind);
+    };
+    dxmt::thread pool[3];
+    for (uint32_t i = 0; i < helpers; i++)
+      pool[i] = dxmt::thread([&work] { work(); });
+    work();
+    for (uint32_t i = 0; i < helpers; i++)
+      pool[i].join();
+  }
+  s_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+  s_blocks += blocks;
+  const uint64_t n = ++s_images;
+  if (n == 1 || (n & 511) == 0)
+    ERR("[bc-astc] ", n, " levels, ", (s_blocks.load() * 16) >> 20, " MB as ASTC (", (s_blocks.load() * 64) >> 20,
+        " MB as RGBA8), ", s_ns.load() / 1000000, " ms spent");
+}
+/* ===================== end MADEIRA (dxmt-bc-astc) ============================ */
+
 uint64_t
 ResourceInitializer::initWithData(
     const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
@@ -584,7 +675,21 @@ ResourceInitializer::initWithData(
   }
 
   const int bc_kind = bc_decode_kind(texture->pixelFormat());
-  if (bc_kind && !is_3d_tex && !device_.supportsBCTextureCompression()) {
+  if (bc_kind && texture->astcStorage()) {
+    /* dxmt-bc-astc: same block grid as the source, 16 bytes a block. */
+    const size_t blocks_w = (width_sub + 3) / 4;
+    const size_t out_bytes = blocks_w * ((height_sub + 3) / 4) * 16;
+    decoded.reset(new (std::nothrow) uint8_t[out_bytes]);
+    if (!decoded) {
+      ERR("[bc-astc] out of memory for ", width_sub, "x", height_sub, ", upload skipped");
+      return 0;
+    }
+    bc_to_astc_image((const uint8_t *)data, row_pitch, decoded.get(), width_sub, height_sub, bc_kind);
+    data = decoded.get();
+    texel_size = 16;                   /* bytes a block, block_size stays 4 */
+    row_pitch = blocks_w * 16;
+    depth_pitch = out_bytes;
+  } else if (bc_kind && !is_3d_tex && !device_.supportsBCTextureCompression()) {
     const uint32_t out_texel = bc_decode_texel_size(bc_kind);
     const size_t out_bytes = (size_t)width_sub * height_sub * out_texel;
     decoded.reset(new (std::nothrow) uint8_t[out_bytes]);
@@ -743,6 +848,29 @@ ResourceInitializer::flushInternal() {
   reset();
   cached_coherent_seq_id = upload_queue_event_.signaledValue();
   gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+  if (madeiraRingTrim()) {
+    /* The command buffer just committed holds its own reference. */
+    if (zero_buffer_size_ > kMadeiraTrimZeroBuffer) {
+      mem_census_sub(MEMOWN_INIT_UPLOAD, zero_buffer_census_);
+      zero_buffer_census_ = 0;
+      zero_buffer_size_ = 0;
+      zero_buffer_ = nullptr;
+    }
+    if (gpu_command_heap_allocator.total_bytes() > kMadeiraTrimUploadsInFlight) {
+      /* A loading screen decodes faster than the GPU copies. This queue waits for
+       * nothing else, so what is committed on it always completes. */
+      static std::atomic<unsigned> n{0};
+      const unsigned i = ++n;
+      const auto t0 = std::chrono::steady_clock::now();
+      upload_queue_event_.waitUntilSignaledValue(seq_id, 1000);
+      cached_coherent_seq_id = upload_queue_event_.signaledValue();
+      gpu_command_heap_allocator.free_finished_blocks(cached_coherent_seq_id);
+      if (i <= 4 || (i & 255) == 0)
+        WARN("[ring-trim] #", i, " waited ",
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
+             " ms for uploads, ", gpu_command_heap_allocator.total_bytes() >> 20, " MB of upload blocks left");
+    }
+  }
   return seq_id;
 }
 
@@ -751,6 +879,11 @@ ResourceInitializer::flushToWait() {
   std::lock_guard<dxmt::mutex> lock(mutex_);
 
   if (idle()) {
+    if (madeiraRingTrim()) {
+      if (cached_coherent_seq_id != current_seq_id_ - 1)
+        cached_coherent_seq_id = upload_queue_event_.signaledValue();
+      gpu_command_heap_allocator.free_finished_blocks(cached_coherent_seq_id);
+    }
     gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
     if (cached_coherent_seq_id == current_seq_id_ - 1)
       return 0;

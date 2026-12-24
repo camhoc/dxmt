@@ -7,6 +7,7 @@
 
 #include "airconv_public.h"
 #include "d3d9_buffer.hpp"
+#include "d3d9_vb_range.hpp"
 #include "d3d9_create_validation.hpp"
 #include "d3d9_cube_texture.hpp"
 #include "d3d9_cursor_validation.hpp"
@@ -7545,7 +7546,8 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, U
     if (ib_handle == 0)
       return D3D_OK;
     BatchedDraw draw{};
-    draw.cap = BuildDrawCapture(0, 0);
+    // The fan reads the vertices StartVertex .. StartVertex + PrimitiveCount + 1 (DXMT_D9_VB_RANGE).
+    draw.cap = BuildDrawCapture(0, 0, StartVertex, PrimitiveCount + 2);
     draw.type = BatchedDraw::kIndexed;
     draw.primitive_type = D3DPT_TRIANGLELIST;
     draw.vertex_or_index_count = PrimitiveCount * 3;
@@ -7559,7 +7561,7 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, U
   }
   UINT vertex_count = prim_to_vertex_count(PrimitiveType, PrimitiveCount);
   BatchedDraw draw{};
-  draw.cap = BuildDrawCapture(0, 0);
+  draw.cap = BuildDrawCapture(0, 0, StartVertex, vertex_count);
   draw.type = BatchedDraw::kNonIndexed;
   draw.primitive_type = PrimitiveType;
   draw.vertex_or_index_count = vertex_count;
@@ -7739,7 +7741,7 @@ MTLD3D9Device::DrawIndexedPrimitive(
 // Validation gate reads from capture (caller-provided or UP-built at queue time).
 // UP build at queue time ensures validation sees shader/RT bindings from draw thread, not FlushDrawBatch thread.
 MTLD3D9Device::D3D9DrawCapture
-MTLD3D9Device::BuildDrawCapture(UINT ib_begin, UINT ib_end) {
+MTLD3D9Device::BuildDrawCapture(UINT ib_begin, UINT ib_end, UINT vb_start, UINT vb_count) {
   // Bring every bound buffer's device copy up to date before the record timer
   // starts. The refresh charges itself to the staging axis, so timing it here as
   // well would count it on two axes that the frontend total adds together, and
@@ -7747,9 +7749,47 @@ MTLD3D9Device::BuildDrawCapture(UINT ib_begin, UINT ib_end) {
   // cache is current, and refreshing every stream before any is frozen still
   // leaves each rename ahead of the freeze that names it. The pre-draw sweeps in
   // QueueBatchedDraw sit outside their timer for the same reason.
+  //
+  // DXMT_D9_VB_RANGE (from BCD, off by default): a non-indexed draw (vb_count) stores only the vertices it reads of each
+  // stream d3d9_vb_range.hpp can trust with a range; every other stream, and every other draw, refreshes the whole mirror.
+  static_assert(d9vb::kMaxStreams == D3D9_MAX_VERTEX_STREAMS && d9vb::kTypeUnused == D3DDECLTYPE_UNUSED
+                    && d9vb::kMethodDefault == D3DDECLMETHOD_DEFAULT && d9vb::kEndStream == 0xff,
+                "d3d9_vb_range.hpp repeats these");
+  d9vb::Plan vb_plan[d9vb::kMaxStreams];
+  uint32_t vb_ranged = 0;
+  if (vb_count != 0 && m_vertexDeclaration.ptr() && d9vb::rangeRefreshEnabled()) {
+    d9vb::Stream streams[d9vb::kMaxStreams];
+    for (uint32_t s = 0; s < D3D9_MAX_VERTEX_STREAMS; ++s) {
+      if (auto *vb = m_vertexBuffers[s].ptr()) {
+        streams[s].id = reinterpret_cast<uintptr_t>(vb);
+        streams[s].size = vb->size();
+        streams[s].offset = m_streamOffsets[s];
+        streams[s].stride = m_streamStrides[s];
+        streams[s].freq = m_streamFreq[s];
+      }
+    }
+    const D3DVERTEXELEMENT9 *decl = m_vertexDeclaration->elements();
+    const UINT decl_count = m_vertexDeclaration->elementCount();
+    d9vb::Element elements[64];
+    size_t n = 0;
+    bool fits = decl_count <= 64;
+    for (UINT i = 0; fits && i < decl_count; ++i) {
+      elements[n].stream = static_cast<uint8_t>(decl[i].Stream > 0xff ? 0xfe : decl[i].Stream);
+      elements[n].type = decl[i].Type;
+      elements[n].method = decl[i].Method;
+      elements[n].offset = decl[i].Offset;
+      ++n;
+    }
+    if (fits)
+      vb_ranged = d9vb::planDraw(streams, elements, n, vb_start, vb_count, vb_plan);
+  }
   for (uint32_t s = 0; s < D3D9_MAX_VERTEX_STREAMS; ++s) {
-    if (auto *vb = m_vertexBuffers[s].ptr())
-      vb->refreshWholeMirror();
+    if (auto *vb = m_vertexBuffers[s].ptr()) {
+      if (vb_ranged != 0 && vb_plan[s].ranged)
+        vb->refreshRange(vb_plan[s].begin, vb_plan[s].end);
+      else
+        vb->refreshWholeMirror();
+    }
   }
   // The index buffer stores only the bytes the draw reads, nothing for a draw
   // that reads none of it (the declaration's comment).
@@ -11249,7 +11289,7 @@ bool
 MTLD3D9Device::drainForDynamicRename() {
   static const bool enabled = [] {
     const bool value = env::getEnvVar("DXMT_D9_RENAME_WAIT") != "0";
-    Logger::warn(str::format("[d9-rename-wait] madeira-bcd enabled=", value, " (DXMT_D9_RENAME_WAIT=0 keeps the stale draw)"));
+    Logger::warn(str::format("[d9-rename-wait] madeira-cmp enabled=", value, " (DXMT_D9_RENAME_WAIT=0 keeps the stale draw)"));
     return value;
   }();
   if (!enabled)
@@ -11284,7 +11324,7 @@ MTLD3D9Device::drainForDynamicRename() {
   m_renameDrainUs += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - start).count();
   if (++m_renameDrains <= 4 || !(m_renameDrains % 256))
-    Logger::warn(str::format("[d9-rename-wait] madeira-bcd drains=", m_renameDrains, " avg-us=", m_renameDrainUs / m_renameDrains,
+    Logger::warn(str::format("[d9-rename-wait] madeira-cmp drains=", m_renameDrains, " avg-us=", m_renameDrainUs / m_renameDrains,
                              " in-place=", m_renameInPlace));
   return true;
 }
@@ -11292,7 +11332,7 @@ MTLD3D9Device::drainForDynamicRename() {
 void
 MTLD3D9Device::noteRenameInPlace() {
   if (++m_renameInPlace <= 4 || !(m_renameInPlace % 256))
-    Logger::warn(str::format("[d9-rename-wait] madeira-bcd in-place=", m_renameInPlace,
+    Logger::warn(str::format("[d9-rename-wait] madeira-cmp in-place=", m_renameInPlace,
                              " (nothing left to recycle; the store went into the GPU-idle current generation)"));
 }
 

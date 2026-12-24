@@ -262,6 +262,22 @@ struct SignatureContext {
   unsigned ps_inputs_seen = 0;
   unsigned ps_inputs_zeroed = 0;
   std::string ps_inputs_zeroed_names;
+  /* ps-pair-types (Dec 21, Pacific Drive): what the paired vertex stage declares
+   * for each interpolant name -- its component type and its D3D system value.
+   * Metal rejects the whole pipeline ("Fragment input(s) `user(reg2_0)`
+   * mismatching vertex shader output type(s) or not written by vertex shader")
+   * when a name the VS DOES write is declared with another type, or when the VS
+   * writes that register as a system value (no user() output exists for it).
+   * Set whenever provided_interpolants is set: the mismatch is always LOGGED.
+   * ps_pair_types (env MADEIRA_PS_PAIR_TYPES=1, default 0) also FIXES it. */
+  struct vs_interpolant_info {
+    RegisterComponentType type;
+    uint32_t system_value;
+  };
+  const std::unordered_map<std::string, vs_interpolant_info> *provided_interpolant_info = nullptr;
+  bool ps_pair_types = false;
+  unsigned ps_inputs_mismatched = 0;
+  std::string ps_inputs_mismatched_names;
   uint32_t pso_sample_mask;
   // it is considered optional (as a hint)
   air::MTLPixelFormat pixel_formats[8];

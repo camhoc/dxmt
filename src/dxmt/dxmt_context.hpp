@@ -220,6 +220,7 @@ struct RenderEncoderData : EncoderData {
   bool use_visibility_result = 0;
   bool use_tessellation = 0;
   bool use_geometry = 0;
+  bool madeira_argbuf_inline = 0; /* pass-merge-argbuf-1: the command list starts by binding its own argument buffer */
   bool use_emulated_so = 0;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
@@ -567,12 +568,12 @@ public:
     if (!src || off + bytes > alloc->length()) {
       unsigned n = !src ? ++nomap : ++oob;
       if (n <= 4 || (n & 0xffff) == 0)
-        WARN("[idx-align] madeira-bcd encode: realign skipped (", !src ? "no CPU mapping" : "range past the buffer",
+        WARN("[idx-align] madeira-cmp encode: realign skipped (", !src ? "no CPU mapping" : "range past the buffer",
              ", #", n, ")");
       return false;
     }
     if (++copied <= 4 || (copied & 0xfffff) == 0)
-      WARN("[idx-align] madeira-bcd encode: realigned (#", copied, ", ", bytes, " bytes)");
+      WARN("[idx-align] madeira-cmp encode: realigned (#", copied, ", ", bytes, " bytes)");
     memcpy(getMappedArgumentBuffer<char>(pad_off), src + off, bytes);
     buf = getFinalArgumentBuffer();
     off = getFinalArgumentBufferOffset(pad_off);
@@ -1016,6 +1017,9 @@ private:
   DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
   bool hasDataDependency(EncoderData* from, EncoderData* to);
   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
+  bool madeiraPassMergeArgbufAllowed(RenderEncoderData *former, RenderEncoderData *latter); /* pass-merge-argbuf-1 */
+  std::pair<wmtcmd_base *, wmtcmd_base *> madeiraArgbufBindChain(WMT::Buffer &buffer); /* pass-merge-argbuf-1 */
+  void madeiraMergeAdjacentCompute(EncoderData **encoders, unsigned count); /* pass-merge-compute-1 */
   RenderEncoderColorAttachmentData *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
   RenderEncoderDepthAttachmentData *isClearDepthSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
   RenderEncoderStencilAttachmentData *isClearStencilSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);

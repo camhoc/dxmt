@@ -3,6 +3,8 @@
 #include "d3d11_device_child.hpp"
 #include "dxmt_occlusion_query.hpp"
 #include "log/log.hpp"
+#include <algorithm>
+#include <cstdint>
 #include "../d3d10/d3d10_query.hpp"
 
 namespace dxmt {
@@ -116,10 +118,19 @@ enum class EventState {
 };
 
 constexpr size_t kEventStallThreshold = 64;
+/* dxmt-getdata-park-1 (upstream Madeira PR #680, mugnimaestra): after this many
+ * S_FALSE polls of one event query, each within kEventPollBurstGapNanos of the
+ * last, GetData parks up to kEventPollParkNanos on the CPU fence. */
+constexpr uint32_t kEventPollsBeforePark = 16;
+constexpr uint64_t kEventPollParkNanos = 250 * 1000;
+constexpr uint64_t kEventPollBurstGapNanos = 250 * 1000;
 
 struct MTLD3D11EventQuery : public ID3D11Query1 {
-  virtual void Issue(uint64_t current_seq_id) = 0;
+  virtual void Issue(uint64_t current_seq_id, uint64_t chunk_seq_id = 0) = 0;
   virtual EventState CheckEventState(uint64_t coherent_seq_id) = 0;
+  virtual uint64_t TargetChunkSeqId() const = 0;
+  virtual uint32_t RecordPendingPoll(uint64_t now_ns) = 0;
+  virtual void NoteParkReturn(uint64_t now_ns) = 0;
 };
 
 template <typename DataType>
@@ -130,10 +141,13 @@ public:
 
   UINT STDMETHODCALLTYPE GetDataSize() override { return sizeof(DataType); };
 
-  void Issue(uint64_t current_seq_id) override {
+  void Issue(uint64_t current_seq_id, uint64_t chunk_seq_id = 0) override {
     state = QueryState::Issued;
     should_be_signaled_at = current_seq_id;
+    target_chunk_seq_id = chunk_seq_id;
     stall_counter = 0;
+    poll_burst = 0;
+    last_pending_poll_ns = 0;
   }
 
   EventState CheckEventState(uint64_t coherent_seq_id) override {
@@ -142,6 +156,8 @@ public:
     if (should_be_signaled_at <= coherent_seq_id) {
       state = QueryState::Signaled;
       stall_counter = 0;
+      poll_burst = 0;
+      last_pending_poll_ns = 0;
       return EventState::Signaled;
     }
     if (stall_counter != ~0u) {
@@ -154,10 +170,26 @@ public:
     return EventState::Stall;
   };
 
+  uint64_t TargetChunkSeqId() const override { return target_chunk_seq_id; }
+
+  uint32_t RecordPendingPoll(uint64_t now_ns) override {
+    poll_burst = last_pending_poll_ns && now_ns >= last_pending_poll_ns &&
+                         now_ns - last_pending_poll_ns <= kEventPollBurstGapNanos
+                     ? std::min(poll_burst + 1, kEventPollsBeforePark + 1)
+                     : 1;
+    last_pending_poll_ns = now_ns;
+    return poll_burst;
+  }
+
+  void NoteParkReturn(uint64_t now_ns) override { last_pending_poll_ns = now_ns; }
+
 private:
   QueryState state = QueryState::Undefined;
   uint32_t stall_counter = 0;
   uint64_t should_be_signaled_at = 0;
+  uint64_t target_chunk_seq_id = 0;
+  uint32_t poll_burst = 0;
+  uint64_t last_pending_poll_ns = 0;
 };
 
 class MTLD3D11OcclusionQuery : public ID3D11Query1 {

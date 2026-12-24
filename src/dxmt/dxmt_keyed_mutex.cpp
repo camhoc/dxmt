@@ -18,6 +18,7 @@
 
 #include "dxmt_keyed_mutex.hpp"
 #include "log/log.hpp"
+#include <chrono>
 #include <random>
 
 namespace dxmt {
@@ -36,7 +37,7 @@ KeyedMutex::decRef() {
 #ifdef _WIN32
 
 KeyedMutex::~KeyedMutex() {
-  if (local_kmt_) {
+  if (local_kmt_ && !local_) {
     D3DKMT_DESTROYKEYEDMUTEX destroy = {};
     destroy.hKeyedMutex = local_kmt_;
     D3DKMTDestroyKeyedMutex(&destroy);
@@ -121,6 +122,25 @@ KeyedMutex::import(WMT::Device device, D3DKMT_HANDLE global_kmt) {
   return ret;
 }
 
+Rc<KeyedMutex>
+KeyedMutex::createLocal(WMT::Device device) {
+  auto ret = Rc(new KeyedMutex());
+  ret->local_ = std::make_shared<LocalState>();
+  ret->local_->event = device.newSharedEvent();
+  ret->event_ = ret->local_->event;
+  return ret;
+}
+
+Rc<KeyedMutex>
+KeyedMutex::openLocal() const {
+  if (!local_)
+    return {};
+  auto ret = Rc(new KeyedMutex());
+  ret->local_ = local_;
+  ret->event_ = local_->event;
+  return ret;
+}
+
 HRESULT
 KeyedMutex::acquire(KeyedMutexAcquire &&func_acquire, uint64_t key, uint32_t milliseconds) {
   /**
@@ -129,6 +149,31 @@ KeyedMutex::acquire(KeyedMutexAcquire &&func_acquire, uint64_t key, uint32_t mil
    */
   if (owned_.load(std::memory_order_acquire))
     return E_FAIL;
+
+  if (local_) {
+    uint64_t fence;
+    {
+      std::unique_lock<std::mutex> lock(local_->mutex);
+      auto ready = [&] { return !local_->held && local_->key == key; };
+      if (milliseconds == 0xffffffffu) {
+        local_->changed.wait(lock, ready);
+      } else if (!local_->changed.wait_for(lock, std::chrono::milliseconds(milliseconds), ready)) {
+        static std::atomic<uint32_t> logged{0};
+        if (logged.fetch_add(1) < 8)
+          ERR("[nv12] keyed mutex: acquire key ", key, " timed out after ", milliseconds, " ms (current key ", local_->key, ")");
+        return WAIT_TIMEOUT;
+      }
+      local_->held = true;
+      fence = local_->fence;
+    }
+    func_acquire(fence);
+    fence_value_ = fence;
+    owned_.store(true, std::memory_order_release);
+    static std::atomic<uint32_t> logged_ok{0};
+    if (logged_ok.fetch_add(1) < 6)
+      ERR("[nv12] keyed mutex: acquired key ", key);
+    return S_OK;
+  }
 
   LARGE_INTEGER timeout = {};
   D3DKMT_ACQUIREKEYEDMUTEX acquire = {};
@@ -162,6 +207,22 @@ KeyedMutex::release(KeyedMutexRelease &&func_release, uint64_t key) {
   if (!owned_.load(std::memory_order_acquire))
     return E_FAIL;
 
+  if (local_) {
+    func_release(fence_value_ + 1);
+    {
+      std::lock_guard<std::mutex> lock(local_->mutex);
+      local_->key = key;
+      local_->fence = fence_value_ + 1;
+      local_->held = false;
+    }
+    local_->changed.notify_all();
+    owned_.store(false, std::memory_order_release);
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1) < 6)
+      ERR("[nv12] keyed mutex: released key ", key);
+    return S_OK;
+  }
+
   func_release(fence_value_ + 1);
 
   D3DKMT_RELEASEKEYEDMUTEX release = {};
@@ -181,6 +242,16 @@ KeyedMutex::release(KeyedMutexRelease &&func_release, uint64_t key) {
 #else
 
 KeyedMutex::~KeyedMutex() {};
+
+Rc<KeyedMutex>
+KeyedMutex::createLocal(WMT::Device device) {
+  return {};
+}
+
+Rc<KeyedMutex>
+KeyedMutex::openLocal() const {
+  return {};
+}
 
 Rc<KeyedMutex>
 KeyedMutex::create(WMT::Device device) {

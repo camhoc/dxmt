@@ -5,6 +5,11 @@
 #include "dxmt_presenter.hpp"
 #include "util_likely.hpp"
 #include "dxmt_mem_census.hpp"
+/* dxmt-layer-format-safe: ported from BCD 0.1.1023 tools/patch-dxmt-layer-format.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+#include "log/log.hpp"   /* madeira-bcd: layer-safe format */
+#include "util_env.hpp"
+#include <cstdio>
+#include <string>
 #include "log/log.hpp"
 #include "util_env.hpp"
 
@@ -56,6 +61,36 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   mem_census_add(MEMOWN_PRESENTER, mem_census_texture_bytes(texture_info));  /* ml677 */
 }
 
+/* madeira-bcd: layer-safe format (tools/patch-dxmt-layer-format.py). Any
+   other pixelFormat raises 'CAMetalLayerInvalid' and ends the app: a D3D9
+   R5G6B5 back buffer (Warcraft III) did. The present samples the back buffer,
+   so such a chain presents into a BGRA8Unorm layer. */
+static WMTPixelFormat
+madeira_layer_format(WMTPixelFormat format) {
+  switch ((uint32_t)ORIGINAL_FORMAT(format)) {
+  case WMTPixelFormatBGRA8Unorm:
+  case WMTPixelFormatBGRA8Unorm_sRGB:
+  case WMTPixelFormatRGBA16Float:
+  case WMTPixelFormatRGB10A2Unorm:
+  case WMTPixelFormatBGR10A2Unorm:
+  case WMTPixelFormatBGRA10_XR:
+  case WMTPixelFormatBGRA10_XR_sRGB:
+  case WMTPixelFormatBGR10_XR:
+  case WMTPixelFormatBGR10_XR_sRGB:
+    return format;
+  default:
+    break;
+  }
+  static const bool layer_safe_on = env::getEnvVar("DXMT_LAYER_FORMAT_SAFE") == "1";   /* off unless 1 */
+  if (!layer_safe_on)
+    return format;
+  static std::atomic<uint32_t> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
+    WARN("[layer-format] back buffer format ", (uint32_t)format,
+         " is not a CAMetalLayer format; presenting into BGRA8Unorm");
+  return WMTPixelFormatBGRA8Unorm;
+}
+
 bool
 Presenter::changeLayerProperties(
     WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
@@ -65,7 +100,23 @@ Presenter::changeLayerProperties(
   source_format_ = format;
   should_invalidated |= sample_count_ != sample_count;
   sample_count_ = sample_count;
-  layer_props_.pixel_format = Forget_sRGB(format);
+  layer_props_.pixel_format = madeira_layer_format(Forget_sRGB(format));
+  /* MADEIRA dxmt-layer-bgr10a2 (from Alloy by Flake, patches/dxmt-main/0012, GPL-3.0; credit FlakeIdea/alloy):
+   * a R10G10B10A2 back buffer (most Unreal Engine games) gets an RGB10A2Unorm layer. On macOS that layer is
+   * composited every frame; BGR10A2Unorm (same ten bits, other order) goes to the display directly. The present
+   * pass draws the back buffer into the layer, so only the layer's channel order changes. Whether iOS composites
+   * RGB10A2 layers too is UNPROVEN. Opt-in: env.MADEIRA_DXMT_LAYER_BGR10 = 1; unset or 0 = stock. */
+  {
+    static int on = -1;
+    if (on < 0) {
+      std::string v = env::getEnvVar("MADEIRA_DXMT_LAYER_BGR10");
+      on = (!v.empty() && v != "0") ? 1 : 0;
+      if (on)
+        fprintf(stderr, "[dxmt-layer-bgr10a2] on: RGB10A2 layers become BGR10A2\n");
+    }
+    if (on && layer_props_.pixel_format == WMTPixelFormatRGB10A2Unorm)
+      layer_props_.pixel_format = WMTPixelFormatBGR10A2Unorm;
+  }
   layer_props_.drawable_height = height;
   layer_props_.drawable_width = width;
   colorspace_ = colorspace;

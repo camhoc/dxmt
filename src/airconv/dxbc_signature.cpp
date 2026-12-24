@@ -480,9 +480,56 @@ void handle_signature_ps(
         });
         return;
       }
-      bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << reg)) && interpolation != air::Interpolation::flat;
+      /* ps-pair-types: the VS writes this name, but does it write it the way
+       * we are about to declare it? */
+      auto use_type = type;
+      auto use_interpolation = interpolation;
+      if (ctx.provided_interpolant_info) {
+        auto it = ctx.provided_interpolant_info->find(name);
+        if (it != ctx.provided_interpolant_info->end()) {
+          auto vs_type = it->second.type;
+          auto vs_sv = it->second.system_value;
+          bool sv = vs_sv != microsoft::D3D10_SB_NAME_UNDEFINED;
+          if (sv || (vs_type != type && vs_type != RegisterComponentType::Unknown)) {
+            ctx.ps_inputs_mismatched++;
+            if (ctx.ps_inputs_mismatched_names.size() < 200) {
+              if (!ctx.ps_inputs_mismatched_names.empty()) ctx.ps_inputs_mismatched_names += ",";
+              ctx.ps_inputs_mismatched_names += name + (sv ? "(vs-sv" + std::to_string(vs_sv) + ")" :
+                "(ps-type" + std::to_string((int)type) + " vs-type" + std::to_string((int)vs_type) + ")");
+            }
+            if (ctx.ps_pair_types) {
+              if (vs_sv == microsoft::D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX ||
+                  vs_sv == microsoft::D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX) {
+                /* The VS's value exists in Metal only as the attribute itself. */
+                auto at = vs_sv == microsoft::D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX
+                  ? ctx.func_signature.DefineInput(InputRenderTargetArrayIndex{})
+                  : ctx.func_signature.DefineInput(InputViewportArrayIndex{});
+                ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
+                  return io.InitializeInput(at, reg, mask);
+                });
+                return;
+              }
+              if (sv) {
+                /* Position / clip / cull: no user() output carries it. Zero, as ml1031. */
+                ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
+                  return io.ZeroInputRegister(reg, mask, type != RegisterComponentType::Float);
+                });
+                return;
+              }
+              /* Another component type: declare it as the VS wrote it. D3D
+               * registers are untyped, so the raw bits land in the register
+               * exactly as D3D passes them. Metal interpolates floats only. */
+              use_type = vs_type;
+              if (vs_type != RegisterComponentType::Float)
+                use_interpolation = air::Interpolation::flat;
+            }
+          }
+        }
+      }
+      bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << reg)) && use_interpolation != air::Interpolation::flat &&
+                       use_type == type;
       auto assigned_index = ctx.func_signature.DefineInput(InputFragmentStageIn{
-        .user = name, .type = to_msl_type(type), .interpolation = interpolation, .pull_mode = pull_mode
+        .user = name, .type = to_msl_type(use_type), .interpolation = use_interpolation, .pull_mode = pull_mode
       });
       if (pull_mode) {
         assert(type == RegisterComponentType::Float && "otherwise the input register contains mixed data type");

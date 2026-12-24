@@ -5,6 +5,7 @@
 #include "d3d11_1.h"
 #include "util_math.hpp"
 #include "util_env.hpp"
+#include "dxmt_nv12.hpp"
 
 namespace dxmt {
 
@@ -307,6 +308,33 @@ CreateMTLTextureDescriptorInternal(
   if (Width == 0 || Height == 0 || Depth == 0 || ArraySize == 0 || SampleCount == 0)
     return E_INVALIDARG;
 
+  if (Format == DXGI_FORMAT_NV12 && Nv12Enabled()) {
+    /* Video frames. Metal has no NV12, so this is one buffer-backed R8 texture
+     * of height 3/2: the luma rows, then the interleaved chroma rows, which is
+     * also the layout Direct3D maps. Shaders read it through two plane views. */
+    constexpr UINT refused = D3D11_BIND_CONSTANT_BUFFER | D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER |
+                             D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS;
+    if (Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || ArraySize != 1 || SampleCount != 1 || MipLevels > 1 ||
+        (Width & 1) || (Height & 1) || (BindFlags & refused) || Usage == D3D11_USAGE_DYNAMIC) {
+      ERR("[nv12] unsupported NV12 texture ", Width, "x", Height, " array ", ArraySize, " mips ", MipLevels,
+          " usage ", (uint32_t)Usage, " bind ", BindFlags, " misc ", MiscFlags);
+      return E_INVALIDARG;
+    }
+    static std::atomic<uint32_t> created{0};
+    if (created.fetch_add(1) < 40)
+      ERR("[nv12] texture ", Width, "x", Height, " usage ", (uint32_t)Usage, " bind ", BindFlags, " misc ", MiscFlags);
+    pDescOut->pixel_format = WMTPixelFormatR8Unorm;
+    pDescOut->type = WMTTextureType2D;
+    pDescOut->width = Width;
+    pDescOut->height = Height + Height / 2;
+    pDescOut->depth = 1;
+    pDescOut->array_length = 1;
+    pDescOut->mipmap_level_count = 1;
+    pDescOut->sample_count = 1;
+    pDescOut->usage = WMTTextureUsageShaderRead;
+    return S_OK;
+  }
+
   MTL_DXGI_FORMAT_DESC metal_format;
   if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Format, metal_format))) {
     ERR("CreateMTLTextureDescriptorInternal: creating a texture of invalid "
@@ -360,7 +388,7 @@ CreateMTLTextureDescriptorInternal(
       if (metal_format.PixelFormat == WMTPixelFormatR32Uint ||
           metal_format.PixelFormat == WMTPixelFormatR32Sint ||
           (metal_format.PixelFormat == WMTPixelFormatRG32Uint &&
-           pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple8))) {
+           RG32AtomicSupported(pDevice->GetMTLDevice()))) {   /* dxmt-rg32-atomic-apple9 */
         metal_usage |= WMTTextureUsageShaderAtomic;
       }
     }
@@ -629,6 +657,17 @@ GetLinearTextureLayout(
     uint32_t &BytesPerImage, uint32_t &BytesPerSlice, bool Aligned
 ) {
   auto metal = pDevice->GetMTLDevice();
+  if (Desc.Format == DXGI_FORMAT_NV12 && Nv12Enabled()) {
+    /* One pitch serves both planes: it must suit an R8 and an RG8 view. */
+    uint32_t alignment = 16;
+    alignment = std::max<uint32_t>(alignment, metal.minimumLinearTextureAlignmentForPixelFormat(WMTPixelFormatR8Unorm));
+    alignment = std::max<uint32_t>(alignment, metal.minimumLinearTextureAlignmentForPixelFormat(WMTPixelFormatRG8Unorm));
+    BytesPerRow = align(Desc.Width, alignment);
+    BytesPerImage = BytesPerRow * (Desc.Height + Desc.Height / 2);
+    BytesPerSlice = BytesPerImage;
+    return S_OK;
+  }
+
   MTL_DXGI_FORMAT_DESC metal_format;
 
   if (FAILED(MTLQueryDXGIFormat(metal, Desc.Format, metal_format))) {

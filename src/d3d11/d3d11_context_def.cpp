@@ -1,3 +1,4 @@
+#include "util_env.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_private.h"
 #include "d3d11_context_impl.cpp"
@@ -6,6 +7,14 @@
 #include "dxmt_dynamic.hpp"
 
 namespace dxmt {
+
+/* dxmt-deferred-map. The storage a deferred Map(DISCARD) of a linear texture took is the texture's newest one when its
+ * command list has run: it may not be handed out again while it is. env.MADEIRA_DXMT_DEFERRED_LATEST = 0: as before. */
+static bool
+deferredLatest() {
+  static const bool on = env::getEnvVar("MADEIRA_DXMT_DEFERRED_LATEST") != "0";
+  return on;
+}
 
 struct DynamicBufferAllocation {
   BufferAllocation * allocation;
@@ -219,7 +228,7 @@ public:
           ret->second = {new_allocation.ptr(), id};
         }
         // collect allocated buffers and recycle them when the command list is released
-        ctx_state.current_cmdlist->used_dynamic_lineartextures.push_back({dynamic, new_allocation, false});
+        ctx_state.current_cmdlist->used_dynamic_lineartextures.push_back({dynamic, new_allocation, deferredLatest()});
         EmitST([allocation = new_allocation, texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
           auto _ = texture->rename(forward_rc(allocation));
         });
@@ -279,8 +288,15 @@ public:
       return;
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
       BlitObject texture(device, pResource);
-      UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
-                    dynamic->buffer, row_pitch, depth_pitch);
+      auto mapped = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
+      if (BcStoredPlain(texture.FormatDescription) && mapped != ctx_state.current_dynamic_buffer_allocations.end())
+        /* the overload that decodes the blocks */
+        UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
+                      static_cast<const void *>(mapped->second.allocation->mappedMemory(mapped->second.suballocation)),
+                      row_pitch, depth_pitch, 0);
+      else
+        UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
+                      dynamic->buffer, row_pitch, depth_pitch);
     }
   }
 

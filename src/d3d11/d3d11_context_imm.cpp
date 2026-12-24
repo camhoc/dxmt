@@ -418,8 +418,12 @@ public:
     };
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
       BlitObject texture(device, pResource);
-      UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
-                    dynamic->buffer, row_pitch, depth_pitch);
+      if (BcStoredPlain(texture.FormatDescription))   /* the overload that decodes the blocks */
+        UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
+                      static_cast<const void *>(dynamic->immediateMappedMemory()), row_pitch, depth_pitch, 0);
+      else
+        UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
+                      dynamic->buffer, row_pitch, depth_pitch);
     }
     if (GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
       std::atomic_thread_fence(std::memory_order_release);

@@ -4571,6 +4571,24 @@ public:
       ERR("[bc-astc] copy skipped #", i, ": ", what, " (off: env.MADEIRA_DXMT_BC_ASTC = 0)");
   }
 
+  /* On a GPU without BC these textures are RGBA8/RG8/R8 (remap_unsupported_bc), so a
+   * copy to or from a buffer that is laid out in BC blocks touches up to four times
+   * the bytes the buffer has. The row pitch check in winemetal only catches BC1 and
+   * BC6H: a block row of the others is as long as a texel row. There are no BC bytes
+   * to copy, so say so and skip, as for ASTC storage. */
+  bool
+  BcStoredPlain(const MTL_DXGI_FORMAT_DESC &format) {
+    return bcPlainFix() && (format.Flag & MTL_DXGI_FORMAT_BC) && !device->GetMTLDevice().supportsBCTextureCompression();
+  }
+
+  static void
+  BcCopySkipped(const char *what) {
+    static std::atomic<uint32_t> n{0};
+    const uint32_t i = n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (i <= 4 || (i & 1023) == 0)
+      ERR("[bc-plain] copy skipped #", i, ": ", what);
+  }
+
   void
   CopyTextureBitcast(TextureCopyCommand &&cmd) {
     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
@@ -4608,6 +4626,8 @@ public:
       } else if (auto src = GetTexture(cmd.pSrc)) {
         if (src->astcStorage())
           return AstcCopySkipped("readback");
+        if (BcStoredPlain(cmd.SrcFormat))
+          return BcCopySkipped("readback");
         if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
           InvalidateCurrentPass(true);
           UseCopyDestination(staging_dst);
@@ -4836,6 +4856,8 @@ public:
       } else if (auto src = GetTexture(cmd.pSrc)) {
         if (src->astcStorage())
           return AstcCopySkipped("BC blocks read as another format");
+        if (BcStoredPlain(cmd.SrcFormat))
+          return BcCopySkipped("BC blocks read as another format");
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
@@ -4889,6 +4911,8 @@ public:
       } else if (auto src = GetTexture(cmd.pSrc)) {
         if (dst->astcStorage())
           return AstcCopySkipped("BC blocks written by the GPU");
+        if (BcStoredPlain(cmd.DstFormat))
+          return BcCopySkipped("BC blocks written by the GPU");
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {

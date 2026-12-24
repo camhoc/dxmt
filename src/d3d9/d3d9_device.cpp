@@ -1695,9 +1695,11 @@ MTLD3D9Device::readbackSurfaceMirrors(MTLD3D9Surface *const *surfaces, size_t co
       const auto offset = span.offset + copy.offset;
       const auto mip = surface->mipLevel(), slice = surface->arraySlice();
       const auto pitch = copy.pitch, rows = copy.rows;
-      chunk->emitcc([texture = std::move(texture), src, dst, offset, mip, slice, pitch, rows,
+      chunk->emitcc([access = surface->dxmtTexture(), texture = std::move(texture), src, dst, offset, mip, slice, pitch, rows,
                      width = desc.Width, height = desc.Height](ArgumentEncodingContext &ctx) mutable {
         ctx.startBlitPass();
+        if (access != nullptr && d3d9CopyFences())
+          ctx.access<PipelineStage::Compute>(access, mip, slice, ResourceAccess::Read);
         auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
         cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
         cmd.src = src;
@@ -3037,6 +3039,14 @@ MTLD3D9Device::GetGammaRamp(UINT iSwapChain, D3DGAMMARAMP *pRamp) {
   }
   m_implicitSwapChain->GetGammaRampForChain(pRamp);
 }
+
+/* d3d9-autogen-mips. env.MADEIRA_D3D9_AUTOGEN_FULL = 0: a texture made with D3DUSAGE_AUTOGENMIPMAP and Levels 1 has
+ * one level, as before. */
+static bool
+autogenFullChain() {
+  static const bool on = env::getEnvVar("MADEIRA_D3D9_AUTOGEN_FULL") != "0";
+  return on;
+}
 HRESULT STDMETHODCALLTYPE
 MTLD3D9Device::CreateTexture(
     UINT Width, UINT Height, UINT Levels, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture9 **ppTexture,
@@ -3172,6 +3182,14 @@ MTLD3D9Device::CreateTexture(
   uint32_t app_levels = real_levels;
   if (Usage & D3DUSAGE_AUTOGENMIPMAP) {
     app_levels = 1;
+    // Levels 1 asks for the generated chain just as 0 does (wined3d and DXVK
+    // both replace the count). Metal cannot generate mips for a depth or a block-
+    // compressed texture: CheckDeviceFormat said D3DOK_NOAUTOGEN, so one level.
+    // (Without BC support the storage is a plain colour format, which works.)
+    const bool compressed = (IsCompressedFormat(Format) || Is3DcFormat(Format)) && bcTexturesSupported();
+    const bool can_generate = !compressed && !IsDepthStencilFormat(Format);
+    if (autogenFullChain())
+      metal_levels = can_generate ? d3d9_full_mip_levels(Width, Height, 1) : 1;
   }
 
   // Packed-YUV SCRATCH texture: no Metal format, so there is no backing
@@ -3513,6 +3531,14 @@ MTLD3D9Device::CreateCubeTexture(
   uint32_t app_levels = real_levels;
   if (Usage & D3DUSAGE_AUTOGENMIPMAP) {
     app_levels = 1;
+    // Levels 1 asks for the generated chain just as 0 does (wined3d and DXVK
+    // both replace the count). Metal cannot generate mips for a depth or a block-
+    // compressed texture: CheckDeviceFormat said D3DOK_NOAUTOGEN, so one level.
+    // (Without BC support the storage is a plain colour format, which works.)
+    const bool compressed = (IsCompressedFormat(Format) || Is3DcFormat(Format)) && bcTexturesSupported();
+    const bool can_generate = !compressed && !IsDepthStencilFormat(Format);
+    if (autogenFullChain())
+      metal_levels = can_generate ? d3d9_full_mip_levels(EdgeLength, EdgeLength, 1) : 1;
   }
 
   // Packed-YUV SCRATCH cube: no Metal format, so mirror-only (null
@@ -4970,6 +4996,10 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
   obj_handle_t src_texture_handle = src->metalTexture().handle;
   obj_handle_t dst_buffer_handle = dst->metalBuffer().handle;
   uint32_t src_mip = src->mipLevel();
+  uint32_t src_slice = src->arraySlice();
+  /* The copy has to tell the encoder what it reads, or no fence makes it wait
+   * for the draws into this target (the textures are untracked). */
+  Rc<dxmt::Texture> src_access = src->dxmtTexture();
   uint32_t dst_pitch = dst->pitch();
   uint32_t width = sd.Width;
   uint32_t height = sd.Height;
@@ -4993,14 +5023,16 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
     }
     WMT::Reference<WMT::Buffer> dst_buf_retain(dst->metalBuffer());
     auto *chunk = m_dxmtQueue->CurrentChunk();
-    chunk->emitcc([src_tex_retain = std::move(src_tex_retain), dst_buf_retain = std::move(dst_buf_retain),
+    chunk->emitcc([src_access, src_slice, src_tex_retain = std::move(src_tex_retain), dst_buf_retain = std::move(dst_buf_retain),
                    src_texture_handle, dst_buffer_handle, src_mip, dst_pitch, width, height, row_count, event_handle,
                    signal_seq](ArgumentEncodingContext &ctx) mutable {
       ctx.startBlitPass();
+      if (src_access != nullptr && d3d9CopyFences())
+        ctx.access<PipelineStage::Compute>(src_access, src_mip, src_slice, ResourceAccess::Read);
       auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
       cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
       cmd.src = src_texture_handle;
-      cmd.slice = 0;
+      cmd.slice = src_slice;
       cmd.level = src_mip;
       cmd.origin = WMTOrigin{0, 0, 0};
       cmd.size = WMTSize{width, height, 1};
@@ -5143,14 +5175,16 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
           const obj_handle_t staging_handle = st.buffer.handle;
           const uint64_t slot_offset = static_cast<uint64_t>(slot) * kLateSlotStride;
           auto *late_chunk = m_dxmtQueue->CurrentChunk();
-          late_chunk->emitcc([src_tex_retain = std::move(src_tex_retain), src_texture_handle, staging_handle,
+          late_chunk->emitcc([src_access, src_slice, src_tex_retain = std::move(src_tex_retain), src_texture_handle, staging_handle,
                               slot_offset, dst_pitch, width, height, row_count, src_mip, event_handle,
                               late_signal](ArgumentEncodingContext &ctx) mutable {
             ctx.startBlitPass();
+            if (src_access != nullptr && d3d9CopyFences())
+              ctx.access<PipelineStage::Compute>(src_access, src_mip, src_slice, ResourceAccess::Read);
             auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
             cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
             cmd.src = src_texture_handle;
-            cmd.slice = 0;
+            cmd.slice = src_slice;
             cmd.level = src_mip;
             cmd.origin = WMTOrigin{0, 0, 0};
             cmd.size = WMTSize{width, height, 1};
@@ -5184,14 +5218,16 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
   obj_handle_t ring_buffer_handle = span.handle;
 
   auto *chunk = m_dxmtQueue->CurrentChunk();
-  chunk->emitcc([src_tex_retain = std::move(src_tex_retain), src_texture_handle, ring_buffer_handle, block_offset,
+  chunk->emitcc([src_access, src_slice, src_tex_retain = std::move(src_tex_retain), src_texture_handle, ring_buffer_handle, block_offset,
                  dst_pitch, width, height, row_count, src_mip, event_handle,
                  signal_seq](ArgumentEncodingContext &ctx) mutable {
     ctx.startBlitPass();
+    if (src_access != nullptr && d3d9CopyFences())
+      ctx.access<PipelineStage::Compute>(src_access, src_mip, src_slice, ResourceAccess::Read);
     auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
     cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
     cmd.src = src_texture_handle;
-    cmd.slice = 0;
+    cmd.slice = src_slice;
     cmd.level = src_mip;
     cmd.origin = WMTOrigin{0, 0, 0};
     cmd.size = WMTSize{width, height, 1};
@@ -5328,13 +5364,14 @@ MTLD3D9Device::frontBufferReadback(MTLD3D9SwapChain *chain, IDirect3DSurface9 *p
   obj_handle_t src_texture_handle = src_tex_retain.handle;
   obj_handle_t ring_buffer_handle = span.handle;
   uint32_t src_mip = msaa_resolve != nullptr || front_canvas != nullptr ? 0 : front->mipLevel();
+  Rc<dxmt::Texture> src_access = msaa_resolve != nullptr ? msaa_resolve : front_canvas != nullptr ? front_canvas : front->dxmtTexture();
   Rc<dxmt::Texture> resolve_src = msaa_resolve != nullptr ? front->dxmtTexture() : nullptr;
 
   uint64_t signal_seq = m_currentCmdSeq;
   obj_handle_t event_handle = m_completionEvent.handle;
 
   auto *chunk = m_dxmtQueue->CurrentChunk();
-  chunk->emitcc([src_tex_retain = std::move(src_tex_retain), src_texture_handle, ring_buffer_handle, block_offset,
+  chunk->emitcc([src_access = std::move(src_access), src_tex_retain = std::move(src_tex_retain), src_texture_handle, ring_buffer_handle, block_offset,
                  src_pitch, src_w, src_h, src_mip, event_handle, signal_seq, resolve_src = std::move(resolve_src),
                  resolve_dst = std::move(msaa_resolve)](ArgumentEncodingContext &ctx) mutable {
     if (resolve_src != nullptr)
@@ -5343,6 +5380,8 @@ MTLD3D9Device::frontBufferReadback(MTLD3D9SwapChain *chain, IDirect3DSurface9 *p
           WMTScissorRect{0, 0, src_w, src_h}, WMTOrigin{0, 0, 0}, WMTSize{src_w, src_h, 1}
       );
     ctx.startBlitPass();
+    if (src_access != nullptr && d3d9CopyFences())
+      ctx.access<PipelineStage::Compute>(src_access, src_mip, 0u, ResourceAccess::Read);
     auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
     cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
     cmd.src = src_texture_handle;

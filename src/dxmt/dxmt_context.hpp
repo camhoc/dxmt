@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstring>   /* ml1251: std::memset in encodeBlitCommand */
+#include "util_env.hpp"
 #include "Metal.hpp"
 #include "dxmt_buffer.hpp"
 #if defined(__i386__)  /* madeira-bcd: 32-bit (i386) builds only, as the fork shipped it */
@@ -370,6 +371,14 @@ struct AllocatedTempBufferSlice {
   uint64_t offset;
   uint64_t gpu_address;
 };
+
+/* d3d9-copy-order. env.MADEIRA_D3D9_COPY_FENCE = 0: a Direct3D 9 read-back, stretch or resolve does not wait for
+ * the draws before it, as before. */
+inline bool
+d3d9CopyFences() {
+  static const bool on = env::getEnvVar("MADEIRA_D3D9_COPY_FENCE") != "0";
+  return on;
+}
 
 class ArgumentEncodingContext {
   friend struct SimpleCommandContext<ArgumentEncodingContext>;

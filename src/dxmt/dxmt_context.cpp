@@ -1349,6 +1349,9 @@ ArgumentEncodingContext::resolveDepthTexture(
   auto encoder_info = allocate<ResolveEncoderData>();
   encoder_info->type = EncoderType::Resolve;
   encoder_info->id = nextEncoderId();
+  encoder_info->fence_wait = {};
+  if (d3d9CopyFences())
+    encoder_info->fence_update = {encoder_info->id};
   encoder_current = encoder_info;
 
   encoder_info->src = access(src, src_view, ResourceAccess::Read);
@@ -1378,6 +1381,9 @@ ArgumentEncodingContext::stretchBlit(
   auto encoder_info = allocate<StretchBlitEncoderData>();
   encoder_info->type = EncoderType::StretchBlit;
   encoder_info->id = nextEncoderId();
+  encoder_info->fence_wait = {};
+  if (d3d9CopyFences())
+    encoder_info->fence_update = {encoder_info->id};
   encoder_current = encoder_info;
 
   encoder_info->src = access(src, src_view, ResourceAccess::Read);
@@ -2212,6 +2218,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
         auto encoder = cmdbuf.renderCommandEncoder(info);
         encoder.setLabel(WMT::String::string("DepthResolvePass", WMTUTF8StringEncoding));
+        if (d3d9CopyFences())
+          data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         struct ResolveMetadata {
           uint32_t src_origin[2];
           uint32_t dst_origin[2];
@@ -2232,6 +2240,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
              double(metadata.size[1]), 0.0, 1.0}
         );
         encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
         encoder.endEncoding();
         data->~ResolveEncoderData();
         break;
@@ -2264,6 +2273,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
         auto encoder = cmdbuf.renderCommandEncoder(info);
         encoder.setLabel(WMT::String::string("ShaderResolvePass", WMTUTF8StringEncoding));
+        if (d3d9CopyFences())
+          data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         struct ResolveMetadata {
           uint32_t src_origin[2];
           uint32_t dst_origin[2];
@@ -2283,6 +2294,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
              double(metadata.size[1]), 0.0, 1.0}
         );
         encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
         encoder.endEncoding();
         data->~ResolveEncoderData();
         break;
@@ -2332,6 +2344,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
         auto encoder = cmdbuf.renderCommandEncoder(info);
         encoder.setLabel(WMT::String::string("StretchBlitPass", WMTUTF8StringEncoding));
+        if (d3d9CopyFences())
+          data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         if (data->pso && data->sampler) {
           struct {
             float src_uv_origin[2];
@@ -2351,6 +2365,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           );
           encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
         }
+        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
         encoder.endEncoding();
       }
       data->~StretchBlitEncoderData();
@@ -2998,9 +3013,36 @@ ArgumentEncodingContext::isClearStencilSignatureMatched(ClearEncoderData *clear,
   return &render->stencil;
 }
 
+/* env.MADEIRA_D3D9_PART_RESOLVE = 0: a shader resolve is always folded into the draw pass, as before. */
+static bool
+partResolveCheck() {
+  static const bool on = env::getEnvVar("MADEIRA_D3D9_PART_RESOLVE") != "0";
+  return on;
+}
+
 ArgumentEncodingContext::ResolveSignatureMatchResult
 ArgumentEncodingContext::isResolveSignatureMatched(RenderEncoderData *render, ResolveEncoderData *resolve) {
   ResolveSignatureMatchResult ret{};
+  /* A shader resolve (pso set, Direct3D 9 only) can be a part of the source, go
+   * to another place or into another format. Metal's own resolve can do none of
+   * that: it always resolves the whole attachment, 1:1 and in one format. */
+  if (resolve->is_depth && partResolveCheck())
+    return ret;
+  if (resolve->pso && partResolveCheck()) {
+    auto &src = resolve->src->allocation->descriptor;
+    auto &dst = resolve->dst->allocation->descriptor;
+    const auto src_key = resolve->src->key, dst_key = resolve->dst->key;
+    const uint64_t w = src->width(src_key), h = src->height(src_key);
+    if (src->pixelFormat(src_key) != dst->pixelFormat(dst_key) || dst->width(dst_key) != w || dst->height(dst_key) != h)
+      return ret;
+    if (resolve->src_rect && (resolve->src_rect->x || resolve->src_rect->y))
+      return ret;
+    if (resolve->dst_origin.x || resolve->dst_origin.y)
+      return ret;
+    if ((resolve->resolve_size.width && resolve->resolve_size.width != w) ||
+        (resolve->resolve_size.height && resolve->resolve_size.height != h))
+      return ret;
+  }
   for (unsigned i = 0; i < render->render_target_count; i++) {
     auto &color = render->colors[i];
     if (!color.attachment)

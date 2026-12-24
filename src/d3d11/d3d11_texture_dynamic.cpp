@@ -7,6 +7,7 @@
 #include "dxmt_texture.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_enumerable.hpp"
+#include "dxmt_device.hpp"
 
 namespace dxmt {
 
@@ -153,7 +154,21 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
   flags.set(TextureAllocationFlag::ShaderReadonly);
   if (pInitialData) {
     auto default_allocation = texture->allocate(flags);
-    InitializeTextureData(pDevice, default_allocation->texture(), finalDesc, pInitialData);
+    MTL_DXGI_FORMAT_DESC format_desc = {};
+    MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
+    if (bcPlainFix() && (format_desc.Flag & MTL_DXGI_FORMAT_BC) && !pDevice->GetMTLDevice().supportsBCTextureCompression()) {
+      /* stored as RGBA8/RG8/R8: decode the blocks, as for a default texture */
+      auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
+      for (auto &sub : EnumerateSubresources(finalDesc)) {
+        auto &data = pInitialData[sub.SubresourceId];
+        initializer.initWithData(
+            texture.ptr(), default_allocation.ptr(), sub.ArraySlice, sub.MipLevel, data.pSysMem, data.SysMemPitch,
+            data.SysMemSlicePitch, format_desc.Flag
+        );
+      }
+    } else {
+      InitializeTextureData(pDevice, default_allocation->texture(), finalDesc, pInitialData);
+    }
     texture->rename(std::move(default_allocation));
     *ppTexture =
         reinterpret_cast<typename tag::COM_IMPL *>(

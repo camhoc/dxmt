@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util_env.hpp"
 #include "Metal.hpp"
 #include <map>
 
@@ -58,6 +59,14 @@ Recall_sRGB_ForRenderTarget(WMTPixelFormat format) {
 bool IsBlockCompressionFormat(WMTPixelFormat format);
 
 uint32_t DepthStencilPlanarFlags(WMTPixelFormat format);
+
+/* dxmt-bc-dynamic. env.MADEIRA_DXMT_BC_PLAIN = 0: on a GPU without BC, dynamic BC textures and buffer copies of BC
+ * textures take the raw blocks as texels, as before. */
+inline bool
+bcPlainFix() {
+  static const bool on = env::getEnvVar("MADEIRA_DXMT_BC_PLAIN") != "0";
+  return on;
+}
 
 enum MTL_DXGI_FORMAT_FLAG {
   MTL_DXGI_FORMAT_TYPELESS = 1,

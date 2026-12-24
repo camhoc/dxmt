@@ -120,6 +120,7 @@ private:
       blit_cmd_tail->next.set(ptr);
       blit_cmd_tail = ptr;
       ptr->next.set(nullptr);
+      ptr->type = WMTBlitCommandNop; /* linked before the caller fills it in */
       *p = (T *)ptr;
       return true;
     }

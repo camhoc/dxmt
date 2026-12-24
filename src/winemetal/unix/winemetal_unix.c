@@ -924,6 +924,8 @@ static void madeira_pt_commit(id<MTLCommandBuffer> cb) {
   [copy release];
 }
 
+extern void madeira_vframes_committed(void *cb) __attribute__((weak));   /* video-frames, see madeira_vframes_next below */
+
 static NTSTATUS
 _MTLCommandBuffer_commit(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
@@ -950,6 +952,8 @@ _MTLCommandBuffer_commit(void *obj) {
     madeira_gpu_meter_attach((id<MTLCommandBuffer>)params->handle);
   madeira_pt_commit((id<MTLCommandBuffer>)params->handle); /* pass-time-1: no-op unless MADEIRA_PASS_TIME_TRACE */
   [(id<MTLCommandBuffer>)params->handle commit];
+  if (madeira_vframes_committed)
+    madeira_vframes_committed((void *)params->handle);   /* video-frames */
   return STATUS_SUCCESS;
 }
 
@@ -4172,6 +4176,21 @@ static inline void madeira_frame_mark_drawable(id drawable) {
   if (madeira_frame_mark && drawable) madeira_frame_mark((const void *)[(id<CAMetalDrawable>)drawable layer]);
 }
 
+/* screen-fx: the player's screen effects (app/Madeira/ScreenEffectsEngine.m), drawn over the finished picture
+ * on the game's own command buffer, right before it is presented. Weak, like the mark above. Nothing is encoded
+ * or allocated while no effect is on. env.MADEIRA_SCREEN_FX = 0 keeps them off (read by the app). */
+extern int madeira_sfx_wanted(void) __attribute__((weak));
+extern int madeira_sfx_apply(void *cb, void *drawable) __attribute__((weak));
+static inline void madeira_screen_fx(id cb, id drawable) {
+  if (madeira_sfx_apply && cb && drawable) madeira_sfx_apply((void *)cb, (void *)drawable);
+}
+
+/* video-frames: extra pictures from iOS 26's video frame interpolation (app/Madeira/VideoFrames.m). While a player has
+ * them on, nextDrawable hands out a stand-in for the drawable and a worker presents it after the game's commit. Weak, and
+ * one load each while they are off. env.MADEIRA_VIDEO_FRAMES = 0 keeps them off (read by the app). */
+extern int madeira_vframes_next(void *layer, int panel_hz, void **out) __attribute__((weak));
+extern int madeira_vframes_present(void *cb, void *drawable, double min_duration) __attribute__((weak));
+
 /* iOS-Madeira 2026-05-18: exposed for SwiftUI FPS overlay. Reads the
  * atomic counter on the calling thread (typically a 100ms Swift Timer). */
 uint64_t madeira_get_present_count(void) {
@@ -4935,6 +4954,7 @@ static int madeira_fg_present_inner0(id<MTLCommandBuffer> cb, id<CAMetalDrawable
     [blit copyFromTexture:g_fg.out toTexture:extra.texture];
     [blit endEncoding];
   }
+  madeira_screen_fx(cb, extra); madeira_screen_fx(cb, drawable);   /* screen-fx: on both pictures, after the history took the clean one */
   madeira_fgl_track(extra); madeira_fgl_track(drawable);   /* madeira-bcd: frame generation, live control: both are on their way to the screen */
   [cb presentDrawable:extra];
   [cb presentDrawable:drawable atTime:CACurrentMediaTime() + g_fg.dt * 0.5];
@@ -5116,12 +5136,20 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
     ios_frame_encode_present(0);
   madeira_frame_mark_drawable((id)params->arg);
   madeira_fgl_idle();   /* madeira-bcd: frame generation, live control: switched off from the menu, its pictures are given back */
+  if (madeira_vframes_present && madeira_vframes_present((void *)params->handle, (void *)params->arg, 0.0)) {
+    /* video-frames: the FPS limits hold the game's own frames; the worker presents them with the pictures between */
+    if (mode == 1 || mode == 3 || mode == 4)
+      ios_frame_limiter(madeira_present_limit_to(mode == 3 ? (1.0 / 30.0) : mode == 4 ? (1.0 / 40.0) : (1.0 / 60.0)));
+    madeira_log_present_cadence("presentVideoFrames", 0.0);
+    return STATUS_SUCCESS;
+  }
   /* Frame generation presents both frames itself (madeira_fg_present). */
   if (mode != 2 && madeira_fg_enabled() &&
       madeira_fg_present((id<MTLCommandBuffer>)params->handle, (id<CAMetalDrawable>)params->arg)) {
     madeira_log_present_cadence("presentFramegen", 0.0);
     return STATUS_SUCCESS;
   }
+  madeira_screen_fx((id)params->handle, (id)params->arg);   /* screen-fx */
   if ((mode == 1 || mode == 3 || mode == 4) && madeira_present_limiter_enabled()) {
     /* Opt-in precise pacing: hold the producer to the deadline and then ask
      * for the next vblank with no minimum duration, so the cap is the
@@ -5164,6 +5192,9 @@ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *params = obj;
   madeira_log_present_cadence("presentDrawableAfterMinDuration", params->arg1);
   madeira_frame_mark_drawable((id)params->arg0);
+  if (madeira_vframes_present && madeira_vframes_present((void *)params->handle, (void *)params->arg0, params->arg1))
+    return STATUS_SUCCESS;   /* video-frames */
+  madeira_screen_fx((id)params->handle, (id)params->arg0);   /* screen-fx */
   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
                                    afterMinimumDuration:params->arg1];
   return STATUS_SUCCESS;
@@ -5532,6 +5563,17 @@ _MetalLayer_nextDrawable(void *obj) {
     }
     last_acquire = now;
   }
+  if (madeira_vframes_next) {   /* video-frames: not with MetalFX frame generation or in RAW mode (-1) */
+    void *stand_in = NULL;
+    int hz = g_madeira_intent_hz > 0 ? g_madeira_intent_hz : g_madeira_panel_hz > 0 ? 60 : 0;
+    int r = madeira_vframes_next((void *)params->handle, g_madeira_vsync_mode == 2 || madeira_fg_enabled() ? -1 : hz, &stand_in);
+    if (r) {
+      params->ret = r > 0 ? (obj_handle_t)stand_in : 0;
+      if (r < 0 && madeira_frame_hooks_on())
+        ios_frame_encode_present(1);   /* a frame that reaches no glass, as in RAW mode */
+      return STATUS_SUCCESS;
+    }
+  }
   /* 2026-07-03: measure blocking time. When queued presentations never
    * complete (render server not compositing the layer), all 3 pool
    * drawables stay owned by the presentation queue and this call blocks
@@ -5591,7 +5633,7 @@ _MetalLayer_setProps(void *obj) {
   execute_on_main(^{
     layer.device = (id<MTLDevice>)props->device;
     layer.opaque = props->opaque;
-    layer.framebufferOnly = madeira_fg_enabled() ? NO : props->framebuffer_only;   /* frame generation reads the drawable */
+    layer.framebufferOnly = madeira_fg_enabled() || (madeira_sfx_wanted && madeira_sfx_wanted()) ? NO : props->framebuffer_only;   /* frame generation and screen-fx read the drawable */
     layer.contentsScale = props->contents_scale;
 #if !TARGET_OS_IOS
     layer.displaySyncEnabled = props->display_sync_enabled;

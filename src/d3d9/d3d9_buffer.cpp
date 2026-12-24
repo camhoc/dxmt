@@ -170,6 +170,17 @@ d9vb::rangeRefreshEnabled() {
   return enabled;
 }
 
+bool
+d9vb::indexedRangeEnabled() {
+  static const bool enabled = [] {
+    const bool on = rangeRefreshEnabled() && env::getEnvVar("DXMT_D9_VB_RANGE_INDEXED") == "1";
+    if (on)
+      Logger::info("[d3d9-vertex-range] indexed draws too (DXMT_D9_VB_RANGE_INDEXED=1)");
+    return on;
+  }();
+  return enabled;
+}
+
 MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(
     MTLD3D9Device *device, UINT size, DWORD usage, DWORD fvf, D3DPOOL pool, void *host_ptr, Rc<dxmt::Buffer> dxmt_buffer
 ) :

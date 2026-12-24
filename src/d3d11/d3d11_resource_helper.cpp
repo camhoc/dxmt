@@ -1,3 +1,4 @@
+#include <atomic>
 #include "d3d11_device.hpp"
 #include "d3d11_private.h"
 #include "dxmt_format.hpp"
@@ -299,6 +300,38 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
   return S_OK;
 }
 
+/* madeira [tex-limit]. From BCD 0.1.1024 tools/patch-dxmt-texture-limit.py and patch-dxmt-internal-texture-limit.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-23.
+ * Direct3D 11 answers E_INVALIDARG for a texture over its size limits. Metal ends the process for it. The refusals are
+ * logged. MADEIRA_DXMT_TEX_LIMIT=0: the size goes to Metal, as before. */
+bool
+TextureOverLimit(D3D11_RESOURCE_DIMENSION Dimension, UINT Width, UINT Height, UINT Depth, UINT ArraySize) {
+  bool over = false;
+  switch (Dimension) {
+  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+    over = Width > D3D11_REQ_TEXTURE1D_U_DIMENSION || ArraySize > D3D11_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION;
+    break;
+  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+    over = Width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || Height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+           ArraySize > D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+    break;
+  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+    over = Width > D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION || Height > D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+           Depth > D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION;
+    break;
+  default:
+    break;
+  }
+  if (!over)
+    return false;
+  static const bool on = env::getEnvVar("MADEIRA_DXMT_TEX_LIMIT") != "0";
+  static std::atomic<unsigned> seen{0};
+  const unsigned n = ++seen;
+  if (n <= 8 || !(n & (n - 1)))
+    WARN("[tex-limit] ", on ? "refused " : "passed on (switch off) ", Width, "x", Height, "x", Depth, " array=", ArraySize,
+         " dimension=", (unsigned)Dimension, " #", n);
+  return on;
+}
+
 HRESULT
 CreateMTLTextureDescriptorInternal(
     MTLD3D11Device *pDevice, D3D11_RESOURCE_DIMENSION Dimension, UINT Width,
@@ -306,6 +339,8 @@ CreateMTLTextureDescriptorInternal(
     UINT CPUAccessFlags, UINT MiscFlags, D3D11_USAGE Usage, UINT MipLevels,
     DXGI_FORMAT Format, WMTTextureInfo *pDescOut) {
   if (Width == 0 || Height == 0 || Depth == 0 || ArraySize == 0 || SampleCount == 0)
+    return E_INVALIDARG;
+  if (TextureOverLimit(Dimension, Width, Height, Depth, ArraySize))
     return E_INVALIDARG;
 
   if (Format == DXGI_FORMAT_NV12 && Nv12Enabled()) {

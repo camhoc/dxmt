@@ -1,3 +1,4 @@
+#include <mutex>
 #include "d3d11_swapchain.hpp"
 #include "com/com_guid.hpp"
 #include "config/config.hpp"
@@ -34,6 +35,51 @@ This value is 1 by default.
 constexpr size_t kSwapchainLatency = 1;
 
 namespace dxmt {
+
+/* madeira [rottr-backbuffer]. From BCD 0.1.1024 tools/patch-d3d11-src-rottr.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-23.
+ * Rise of the Tomb Raider asks for a render target as wide as its swap chain and 0x80000300 high: 768 on a number it never
+ * set. With MADEIRA_ROTTR_BACKBUFFER=1 (off unless set, and only in ROTTR.exe) that one request gets the swap chain's own
+ * height. Two swap chains: hands off. */
+namespace {
+struct RottrChain {
+  std::mutex lock;
+  const void *chain = nullptr;
+  MTLD3D11Device *device = nullptr;
+  UINT width = 0, height = 0;
+  bool several = false;
+} rottr_chain;
+
+bool RottrOn() {
+  static const bool on =
+      env::getEnvVar("MADEIRA_ROTTR_BACKBUFFER") == "1" && !_stricmp(env::getExeName().c_str(), "ROTTR.exe");
+  return on;
+}
+} // namespace
+
+void NoteRottrSwapChain(const void *chain, MTLD3D11Device *device, UINT width, UINT height) {
+  if (!RottrOn())
+    return;
+  std::lock_guard<std::mutex> guard(rottr_chain.lock);
+  if (rottr_chain.chain && rottr_chain.chain != chain) {
+    rottr_chain.several = rottr_chain.several || device;
+    return;
+  }
+  rottr_chain.chain = device ? chain : nullptr;
+  rottr_chain.device = device;
+  rottr_chain.width = width;
+  rottr_chain.height = height;
+}
+
+UINT RottrTargetHeight(MTLD3D11Device *device, const D3D11_TEXTURE2D_DESC1 &desc) {
+  if (desc.Height != 0x80000300u || !RottrOn() || desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 ||
+      desc.Usage != D3D11_USAGE_DEFAULT || desc.CPUAccessFlags || desc.MiscFlags ||
+      desc.BindFlags != (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE))
+    return 0;
+  std::lock_guard<std::mutex> guard(rottr_chain.lock);
+  if (!rottr_chain.chain || rottr_chain.several || rottr_chain.device != device || rottr_chain.width != desc.Width)
+    return 0;
+  return rottr_chain.height;
+}
 
 WMTPixelFormat ConvertSwapChainFormat(DXGI_FORMAT format) {
   switch (format) {
@@ -211,6 +257,20 @@ public:
      * reach the game: with env.MADEIRA_SWAP_INIT_FAIL = 1 creation answers the error. Unset or 0: as before, but the
      * failure is logged. */
     initial = ResizeBuffersBase(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
+    /* swap-retry-bgra8. From BCD 0.1.1024 tools/patch-dxmt-swap-init.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only,
+     * additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-24 (any program, by the switch alone). LEGO City
+     * Undercover asks for a window buffer in a format number that does not exist (0x81460001). Only after that creation has
+     * failed, and only for such a number, one plain BGRA8 buffer of the same size is tried. */
+    if (initial == E_FAIL && !backbuffer_ && uint32_t(pDesc->Format) > 0xffffu && desc_.Width && desc_.Height &&
+        desc_.Width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION && desc_.Height <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+        desc_.SampleDesc.Count == 1 && !desc_.SampleDesc.Quality &&
+        (desc_.BufferUsage & DXGI_USAGE_RENDER_TARGET_OUTPUT) && !(desc_.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)) {
+      const bool retry = env::getEnvVar("MADEIRA_SWAP_RETRY_BGRA8") == "1";
+      if (retry)
+        initial = ResizeBuffersBase(0, desc_.Width, desc_.Height, DXGI_FORMAT_B8G8R8A8_UNORM, desc_.Flags);
+      WARN("[swap-retry] the window buffer format ", uint32_t(pDesc->Format), " does not exist",
+           retry ? "; BGRA8 instead, hr=" : " (env.MADEIRA_SWAP_RETRY_BGRA8 = 1 tries BGRA8), hr=", uint32_t(initial));
+    }
     if (FAILED(initial)) {
       const bool report = env::getEnvVar("MADEIRA_SWAP_INIT_FAIL") == "1";
       static std::atomic<unsigned> failed{0};
@@ -227,6 +287,7 @@ public:
   };
 
   ~MTLD3D11SwapChain() {
+    NoteRottrSwapChain(this, nullptr, 0, 0);
     device_context_->WaitUntilGPUIdle();
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
@@ -521,6 +582,9 @@ public:
   HRESULT
   ResizeBuffersBase(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT flags) {
     /* BufferCount ignored */
+    /* madeira [tex-limit]: refuse before the old buffer is let go */
+    if (TextureOverLimit(D3D11_RESOURCE_DIMENSION_TEXTURE2D, Width, Height, 1, 1))
+      return DXGI_ERROR_INVALID_CALL;
     if (Width == 0 || Height == 0) {
       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
     } else {
@@ -575,6 +639,7 @@ public:
       D3D11_ASSERT(metalfx_scaler && "otherwise metalfx failed to initialize");
     }
 
+    NoteRottrSwapChain(this, device_, desc_.Width, desc_.Height);
     return S_OK;
   };
 
@@ -1144,6 +1209,16 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   SetRotation(DXGI_MODE_ROTATION Rotation) final {
+    /* madeira [swapchain-rotation]. From BCD 0.1.1024 tools/patch-dxmt-d11-swapchain-rotation.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-23.
+     * SDL2's Direct3D 11 renderer sets the plain rotation on every new swap chain and gives up when that fails (The Battle
+     * for Wesnoth). A desktop swap chain knows no other rotation. MADEIRA_DXGI_SET_ROTATION=0: E_NOTIMPL, as before. */
+    static const bool answer = env::getEnvVar("MADEIRA_DXGI_SET_ROTATION") != "0";
+    if (answer) {
+      const bool plain = Rotation == DXGI_MODE_ROTATION_UNSPECIFIED || Rotation == DXGI_MODE_ROTATION_IDENTITY;
+      if (!plain)
+        ERR("[swapchain-rotation] refused rotation ", (unsigned)Rotation);
+      return plain ? S_OK : DXGI_ERROR_INVALID_CALL;
+    }
     ERR("DXGISwapChain1::SetRotation: not implemented");
     return E_NOTIMPL;
   };

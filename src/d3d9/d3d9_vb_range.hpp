@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace dxmt {
 namespace d9vb {
@@ -27,6 +28,44 @@ constexpr uint8_t kMethodDefault = 0;
 
 // The switch, read once (d3d9_buffer.cpp): off unless DXMT_D9_VB_RANGE=1.
 bool rangeRefreshEnabled();
+// d9-indexed-vertex-range, read once: off unless DXMT_D9_VB_RANGE_INDEXED=1 (and DXMT_D9_VB_RANGE=1).
+bool indexedRangeEnabled();
+
+// The most index bytes an indexed draw may have to be scanned, and the smallest changed vertex buffer worth it.
+constexpr uint32_t kMaxIndexBytes = 16384;
+constexpr uint32_t kMinIndexedBuffer = 256 * 1024;
+
+// Which vertices an indexed draw reads: [first, first + count), from its own indices. Never from
+// MinVertexIndex/NumVertices, which games fill in wrongly. False (the whole mirrors, as before) for
+// an empty or partial range, a strip restart value, or a vertex before 0.
+// From BCD (https://github.com/thebcd69/bcd-games, tools/patch-dxmt-d9-indexed-vb.py), copyright 2026
+// thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-24.
+inline bool
+indexedVertices(const void *indices, uint64_t bytes, uint32_t width, int32_t base, uint32_t &first, uint32_t &count) {
+  if (!indices || !bytes || bytes > kMaxIndexBytes || (width != 2 && width != 4) || bytes % width)
+    return false;
+  uint32_t low = UINT32_MAX, high = 0;
+  for (uint32_t i = 0; i < bytes; i += width) {
+    uint32_t v = 0;
+    if (width == 2) {
+      uint16_t v16;
+      std::memcpy(&v16, static_cast<const char *>(indices) + i, 2);
+      v = v16;
+    } else {
+      std::memcpy(&v, static_cast<const char *>(indices) + i, 4);
+    }
+    if (v == (width == 2 ? 0xffffu : 0xffffffffu))
+      return false;
+    if (v < low) low = v;
+    if (v > high) high = v;
+  }
+  const int64_t begin = int64_t(base) + low, last = int64_t(base) + high;
+  if (begin < 0 || last >= INT32_MAX)
+    return false;
+  first = uint32_t(begin);
+  count = uint32_t(last - begin + 1);
+  return true;
+}
 
 // Bytes of one element of each D3DDECLTYPE (FLOAT1 .. FLOAT16_4); 0 for any other value.
 inline uint32_t

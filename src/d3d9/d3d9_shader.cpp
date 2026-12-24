@@ -233,7 +233,7 @@ log_shader_dump(
 // the three codegen changes that needed it, and the failure is silent and
 // durable, because the cache is keyed by executable and outlives the build that
 // wrote it.
-static constexpr uint32_t kD9ShaderCacheEpoch = 12; // 12: madeira [d3d9-varyings]
+static constexpr uint32_t kD9ShaderCacheEpoch = 13; // 13: madeira [psize-topology]
 
 static bool
 hash_dxso_args(Sha1HashState &h, const DXSO_SHADER_COMPILATION_ARGUMENT_DATA *args) {
@@ -380,6 +380,8 @@ compile_dxso_to_function(
     // madeira [d3d9-varyings]: shaders made with the switch off are not the same shaders.
     if (!madeira_d3d9_varyings())
       hs.update(static_cast<uint32_t>(0x6e6f7672u)); /* "novr" */
+    if (!madeira_d3d9_psize_topology()) // madeira [psize-topology]: the same
+      hs.update(static_cast<uint32_t>(0x6e6f7073u)); /* "nops" */
     hs.update(byte_code, dwordCount * sizeof(DWORD));
     cache_key.first = hs.final();
     Sha1HashState hv;

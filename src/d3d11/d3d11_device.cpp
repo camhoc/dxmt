@@ -614,7 +614,12 @@ public:
   HRESULT STDMETHODCALLTYPE
   CreateBlendState(const D3D11_BLEND_DESC *pBlendStateDesc,
                    ID3D11BlendState **ppBlendState) override {
-    ID3D11BlendState1 *pBlendState1;
+    /* madeira [blend-state-null]. From BCD 0.1.1024 tools/patch-dxmt-d3d11-blend-state.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-23.
+     * No description: Direct3D 11 answers E_INVALIDARG and clears the result. No off line: this read a null pointer. */
+    InitReturnPtr(ppBlendState);
+    if (!pBlendStateDesc)
+      return E_INVALIDARG;
+    ID3D11BlendState1 *pBlendState1 = nullptr;
     D3D11_BLEND_DESC1 desc;
     desc.AlphaToCoverageEnable = pBlendStateDesc->AlphaToCoverageEnable;
     desc.IndependentBlendEnable = pBlendStateDesc->IndependentBlendEnable;
@@ -1109,6 +1114,17 @@ public:
 
     if (!pDesc)
       return E_INVALIDARG;
+
+    /* madeira [rottr-backbuffer], see RottrTargetHeight */
+    D3D11_TEXTURE2D_DESC1 rottr_desc;
+    if (const UINT height = pInitialData || !ppTexture2D ? 0 : RottrTargetHeight(this, *pDesc)) {
+      rottr_desc = *pDesc;
+      rottr_desc.Height = height;
+      pDesc = &rottr_desc;
+      static std::atomic<unsigned> said{0};
+      if (said++ < 4)
+        WARN("[rottr-backbuffer] a render target of ", rottr_desc.Width, "x2147484416 is made ", height, " high");
+    }
 
     if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED))
       return E_INVALIDARG; // not supported yet

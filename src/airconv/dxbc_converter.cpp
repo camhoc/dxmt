@@ -1075,6 +1075,10 @@ static int parse_shader(
   }
 
   sm50_shader->bbs = read_control_flow(CodeParser, sm50_shader.get(), inputParser, outputParser);
+  if (sm50_shader->shader_info.unhandled_opcode) { /* madeira [unhandled-op] */
+    errorOut << "unhandled dxbc instruction " << sm50_shader->shader_info.unhandled_opcode;
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
 
   auto &binding_table = shader_info->binding_table;
   auto &binding_table_cbuffer = shader_info->binding_table_cbuffer;

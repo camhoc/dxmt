@@ -16,6 +16,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <cstdio>
+#include <cstdlib>
 #include "dxbc_instructions.hpp"
 #include "dxbc_converter.hpp"
 #include "shader_common.hpp"
@@ -2114,6 +2116,18 @@ Instruction readInstruction(
     };
   }
   default: {
+    /* madeira [unhandled-op]. From BCD 0.1.1024 tools/patch-dxmt-airconv-unhandled-op.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-23.
+     * An instruction this converter does not know (Devil May Cry 5: 202, float to double) ended the whole game here. The
+     * shader is refused instead, and the game gets an error for that one shader. MADEIRA_DXMT_UNHANDLED_OP=0: as before. */
+    static const bool refuse = [] {
+      const char *value = std::getenv("MADEIRA_DXMT_UNHANDLED_OP");
+      return !(value && value[0] == '0' && !value[1]);
+    }();
+    if (refuse) {
+      fprintf(stderr, "[unhandled-op] shader refused: instruction %u is not translated\n", (unsigned)Inst.OpCode());
+      shader_info.unhandled_opcode = (uint32_t)Inst.OpCode();
+      return InstNop {};
+    }
     llvm::outs() << "unhandled dxbc instruction " << Inst.OpCode() << "\n";
     assert(0 && "unhandled dxbc instruction");
     return InstNop {};

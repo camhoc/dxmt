@@ -838,6 +838,10 @@ compile_dxso(
   // vs_inject_point_size forces the output for a point draw whose
   // bytecode never writes oPts; the size then rides the uniform.
   bool oPts_used = false;
+  /* psize-topology. From BCD 0.1.1024 tools/patch-airconv-d9-psize-topology.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-23.
+   * Metal refuses a triangle or line pipeline whose vertex function has a [[point_size]] output, and every draw of it is skipped.
+   * The output is made for point draws only (vs_inject_point_size). MADEIRA_D3D9_PSIZE_TOPOLOGY=0: always, as before. */
+  const bool psize_topology = madeira_d3d9_psize_topology();
   if (is_vertex && vs_inject_point_size)
     oPts_used = true;
   int oPts_arg_idx = -1;
@@ -938,7 +942,7 @@ compile_dxso(
               .type = air::msl_float4,
           }
       );
-      if (oPts_used)
+      if (oPts_used && (vs_inject_point_size || !psize_topology))
         oPts_arg_idx = (int)sig.DefineOutput(air::OutputPointSize{});
     } else if (sm3_vs_outputs) {
       // SM3 VS: walk dcls, emit one OutputVertex per `dcl_<usage> o#`.
@@ -1046,7 +1050,7 @@ compile_dxso(
                 .type = air::msl_float4,
             }
         );
-      if (oPts_used)
+      if (oPts_used && (vs_inject_point_size || !psize_topology))
         oPts_arg_idx = (int)sig.DefineOutput(air::OutputPointSize{});
     }
   } else {
@@ -1204,7 +1208,8 @@ compile_dxso(
   // Bytecode-only oPts (a non-injecting point/other draw) keeps the 1.0
   // default seed.
   Value *oPts_slot = nullptr;
-  if (is_vertex && oPts_arg_idx >= 0) {
+  // psize-topology: a shader that writes the size keeps a place to store it, also when this variant has no such output.
+  if (is_vertex && (oPts_arg_idx >= 0 || oPts_used)) {
     oPts_slot = builder.CreateAlloca(float4Ty, nullptr, "oPts");
     Value *seed_splat;
     if (vs_inject_point_size && point_size_arg_idx != ~0u) {

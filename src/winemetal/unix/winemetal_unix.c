@@ -5117,6 +5117,37 @@ static void madeira_fgl_idle(void) {
   pthread_mutex_unlock(&g_fg_mu);
 }
 
+/* pause-game: the in-game menu's Pause. While it is on, the thread that shows the game's next picture waits here, before
+ * the picture goes out; the game then fills its few frames of queue and stands still, and its sound clock stands still too
+ * (madeira_audio_set_paused). Nothing else is stopped, and no memory or thread state is touched. One relaxed load a frame
+ * while it is off. The app opens the gate for Resume, Quit game, Stop and the end of a session.
+ * The idea is from BCD (thebcd69/bcd-games, GPL-3.0, see LICENSE-BCD); written for Madeira 2026-12-24. */
+static pthread_mutex_t g_pause_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pause_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic int g_pause_on, g_pause_waiting;
+
+void madeira_game_pause_set(int on) {
+  pthread_mutex_lock(&g_pause_mu);
+  atomic_store_explicit(&g_pause_on, on ? 1 : 0, memory_order_relaxed);
+  if (!on) pthread_cond_broadcast(&g_pause_cv);
+  pthread_mutex_unlock(&g_pause_mu);
+}
+
+/* How many threads wait at the gate; 0 a while after a pause means this game shows its pictures another way. */
+int madeira_game_pause_waiting(void) {
+  return atomic_load_explicit(&g_pause_waiting, memory_order_relaxed);
+}
+
+void madeira_game_pause_gate(void) {
+  if (!atomic_load_explicit(&g_pause_on, memory_order_relaxed)) return;
+  if (pthread_main_np()) return;   /* the app's own thread must never wait for its own button */
+  pthread_mutex_lock(&g_pause_mu);
+  atomic_fetch_add_explicit(&g_pause_waiting, 1, memory_order_relaxed);
+  while (atomic_load_explicit(&g_pause_on, memory_order_relaxed)) pthread_cond_wait(&g_pause_cv, &g_pause_mu);
+  atomic_fetch_sub_explicit(&g_pause_waiting, 1, memory_order_relaxed);
+  pthread_mutex_unlock(&g_pause_mu);
+}
+
 static NTSTATUS
 _MTLCommandBuffer_presentDrawable(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
@@ -5127,6 +5158,7 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
     wmtr_call(RM_OP_PRESENT_DRAWABLE, &a, sizeof a, 0, 0, 0);
     return STATUS_SUCCESS;
   }
+  madeira_game_pause_gate();   /* pause-game */
   int mode = g_madeira_vsync_mode;
   {   /* madeira-bcd fps-gov (tools/patch-winemetal-fps-cap.py): the governor's frame cap, opt-in */
     extern unsigned long long ios_fps_cap_dxmt_pace(void);
@@ -5193,6 +5225,7 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *params = obj;
+  madeira_game_pause_gate();   /* pause-game */
   madeira_log_present_cadence("presentDrawableAfterMinDuration", params->arg1);
   madeira_frame_mark_drawable((id)params->arg0);
   if (madeira_vframes_present && madeira_vframes_present((void *)params->handle, (void *)params->arg0, params->arg1))
@@ -7921,13 +7954,44 @@ CREATES(_MTLDevice_newResidencySet)(void *obj) {
   return STATUS_SUCCESS;
 }
 
+/* residency-lock. From the BCD fork by thebcd69 (tools/patch-winemetal-residency-lock.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+ * An MTLResidencySet is not thread-safe. The Direct3D 12 runtime adds to it from the threads that make resources, removes
+ * from it on release and commits it from the queue, and Ghost of Tsushima died inside that commit. One leaf lock around
+ * every change (wmt_stale_check stays outside it). Off: env.MADEIRA_RESIDENCY_LOCK = 0. */
+static os_unfair_lock wmt_resset_lock = OS_UNFAIR_LOCK_INIT;
+
+static bool
+wmt_resset_locked(void) {
+  static dispatch_once_t once;
+  static bool on;
+  dispatch_once(&once, ^{
+    const char *e = getenv("MADEIRA_RESIDENCY_LOCK");
+    on = !(e && e[0] == '0' && !e[1]);
+  });
+  return on;
+}
+
+static void
+wmt_resset_enter(void) {
+  if (wmt_resset_locked())
+    os_unfair_lock_lock(&wmt_resset_lock);
+}
+
+static void
+wmt_resset_leave(void) {
+  if (wmt_resset_locked())
+    os_unfair_lock_unlock(&wmt_resset_lock);
+}
+
 static NTSTATUS
 _MTLResidencySet_addAllocations(void *obj) {
   struct unixcall_mtlresidencyset_addallocations *params = obj;
   if (wmtr_enabled())
     return wmt_remote_residency_batch(params->set, RM_RESIDENCY_ADD, params->allocations.ptr, params->count);
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
+  wmt_resset_enter();
   [set addAllocations:(id<MTLAllocation> const *)params->allocations.ptr count:params->count];
+  wmt_resset_leave();
   return STATUS_SUCCESS;
 }
 
@@ -7937,7 +8001,9 @@ _MTLResidencySet_removeAllocations(void *obj) {
   if (wmtr_enabled())
     return wmt_remote_residency_batch(params->set, RM_RESIDENCY_REMOVE, params->allocations.ptr, params->count);
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
+  wmt_resset_enter();
   [set removeAllocations:(id<MTLAllocation> const *)params->allocations.ptr count:params->count];
+  wmt_resset_leave();
   return STATUS_SUCCESS;
 }
 
@@ -7946,7 +8012,9 @@ _MTLResidencySet_removeAllAllocations(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
   if (wmtr_enabled()) return wmt_remote_residency_batch(params->handle, RM_RESIDENCY_REMOVE_ALL, NULL, 0);
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->handle;
+  wmt_resset_enter();
   [set removeAllAllocations];
+  wmt_resset_leave();
   return STATUS_SUCCESS;
 }
 
@@ -7958,7 +8026,9 @@ _MTLResidencySet_commit(void *obj) {
     return wmtr_call(RM_OP_RESIDENCY_COMMIT, &a, sizeof(a), NULL, 0, NULL) == RM_OK ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
   }
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->handle;
+  wmt_resset_enter();
   [set commit];
+  wmt_resset_leave();
   return STATUS_SUCCESS;
 }
 
@@ -7971,7 +8041,9 @@ _MTLCommandQueue_addResidencySet(void *obj) {
   }
   id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->handle;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->arg;
+  wmt_resset_enter();
   [queue addResidencySet:set];
+  wmt_resset_leave();
   return STATUS_SUCCESS;
 }
 
@@ -9585,9 +9657,9 @@ static NTSTATUS _madeira_ctl(void *args) {
   case 7: {   /* ml2000: memory headroom for DXMT's automatic mip clamp.
                * len = os_proc_available_memory() bytes (lowered to the memory
                * cap, see madeira_ram_cap), ptr = phys_footprint
-               * bytes (0 when task_info fails), ret = 1. ret stays 0 when the
-               * limit is unknown (0 from os_proc_available_memory) and in
-               * remote mode, where textures live on the other machine. No
+               * bytes (0 when task_info fails), ret = 1 for a known metric.
+               * ret stays 0 before the first usable sample and in remote mode,
+               * where textures live on the other machine. No
                * pointer is read or written, which is why the wow64 entry may
                * forward this op unchanged. */
     task_vm_info_data_t vmi; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
@@ -9596,7 +9668,14 @@ static NTSTATUS _madeira_ctl(void *args) {
     foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &cnt) == KERN_SUCCESS
                ? (uint64_t)vmi.phys_footprint : 0;
     avail = madeira_avail_memory(foot);
-    if (!avail) break;
+    /* headroom-zero. From the BCD fork by thebcd69 (tools/patch-winemetal-headroom-zero.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+     * Zero headroom after a valid local reading is pressure.
+     * Keep it distinct from an unavailable metric so auto clamp can recover. */
+    static atomic_bool headroom_measured;
+    if (avail)
+      atomic_store_explicit(&headroom_measured, true, memory_order_relaxed);
+    else if (!foot || !atomic_load_explicit(&headroom_measured, memory_order_relaxed))
+      break;
     a->len = avail;
     a->ptr = foot;
     a->ret = 1;
@@ -9744,9 +9823,12 @@ _MTLResidencySet_addAllocation(void *obj) {
     wmtr_call(RM_OP_RESIDENCY_ADD, &a, sizeof a, 0, 0, 0);
     return STATUS_SUCCESS;
   }
-  if (@available(iOS 18.0, macOS 15.0, *))
+  if (@available(iOS 18.0, macOS 15.0, *)) {
     wmt_stale_check(params->arg, "residency add");   /* ml1156 */
+    wmt_resset_enter();
     [(id<MTLResidencySet>)params->handle addAllocation:(id<MTLAllocation>)params->arg];
+    wmt_resset_leave();
+  }
   return STATUS_SUCCESS;
 }
 
@@ -9757,8 +9839,11 @@ static NTSTATUS
 _MTLResidencySet_removeAllocation(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
   if (wmtr_enabled()) return STATUS_SUCCESS;   /* the remote host owns its own set */
-  if (@available(iOS 18.0, macOS 15.0, *))
+  if (@available(iOS 18.0, macOS 15.0, *)) {
+    wmt_resset_enter();
     [(id<MTLResidencySet>)params->handle removeAllocation:(id<MTLAllocation>)params->arg];
+    wmt_resset_leave();
+  }
   return STATUS_SUCCESS;
 }
 
@@ -9809,7 +9894,14 @@ _MTLDevice_newPlacementHeap(void *obj) {
     hd.type = MTLHeapTypePlacement;
     hd.size = params->size;
     hd.storageMode = ((params->options & 0x30) == WMTResourceStorageModePrivate) ? MTLStorageModePrivate : MTLStorageModeShared;
-    hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    { /* heap-untracked. From the BCD fork by thebcd69 (tools/patch-winemetal-heap-untracked.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24. */
+      static int untracked = -1, said;
+      if (untracked < 0) untracked = madeira_cfg_int("heap-untracked", 0) > 0;
+      hd.hazardTrackingMode = untracked ? MTLHazardTrackingModeUntracked : MTLHazardTrackingModeTracked;
+      if (untracked && said++ < 3)
+        fprintf(stderr, "[heap-untracked] placement heap %llu MB: hazard tracking OFF (madeira.cfg heap-untracked = 1; "
+                        "the D3D12 runtime's encoder fences order its work)\n", (unsigned long long)(params->size >> 20));
+    }
     params->ret = (obj_handle_t)[(id<MTLDevice>)params->device newHeapWithDescriptor:hd];
     [hd release];
   }
@@ -9895,8 +9987,10 @@ _MadeiraMTLResidencySet_commit(void *obj) {
     return STATUS_SUCCESS;
   }
   if (@available(iOS 18.0, macOS 15.0, *)) {
+    wmt_resset_enter();
     [(id<MTLResidencySet>)params->handle commit];
     [(id<MTLResidencySet>)params->handle requestResidency];
+    wmt_resset_leave();
   }
   return STATUS_SUCCESS;
 }
@@ -9909,8 +10003,11 @@ _MadeiraMTLCommandQueue_addResidencySet(void *obj) {
     wmtr_call(RM_OP_QUEUE_ADD_RESIDENCY, &a, sizeof a, 0, 0, 0);
     return STATUS_SUCCESS;
   }
-  if (@available(iOS 18.0, macOS 15.0, *))
+  if (@available(iOS 18.0, macOS 15.0, *)) {
+    wmt_resset_enter();
     [(id<MTLCommandQueue>)params->handle addResidencySet:(id<MTLResidencySet>)params->arg];
+    wmt_resset_leave();
+  }
   return STATUS_SUCCESS;
 }
 

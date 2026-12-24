@@ -22,6 +22,16 @@ madeira_d3d9_varyings() {
   return on;
 }
 
+/* madeira [psize-topology] (dxso_compile.cpp); d3d9_shader.cpp puts it in the shader cache's key too. */
+inline bool
+madeira_d3d9_psize_topology() {
+  static const bool on = [] {
+    const char *value = std::getenv("MADEIRA_D3D9_PSIZE_TOPOLOGY");
+    return !(value && value[0] == '0' && !value[1]);
+  }();
+  return on;
+}
+
 /* The Metal name of a semantic, the same on both sides. Empty for the two that are built-in outputs, not varyings:
  * POSITION0 and PSIZE0. */
 inline std::string

@@ -16,7 +16,7 @@ public:
   beginEncoder() {
     assert(!within_encoder);
     assert(!current_data_is_dirty);
-    assert(!~previous_offset);
+    assert(previous_offset == kCountingOff || previous_offset == kStillCounting);
     within_encoder = true;
   }
 
@@ -43,11 +43,20 @@ public:
     return next_offset;
   }
 
+  /* MADEIRA (vis-merge): ArgumentEncodingContext may later join this pass and the next one
+   * into one Metal encoder. If this pass ends while it still counts samples, the first draw
+   * of the next pass has to state its own mode, also when that mode is "off"; otherwise its
+   * samples are added to this pass's query. False: the old behaviour, which takes every
+   * pass to start with counting off.
+   * From Will Faust's Madeira (app-store-target, engine/patches/dxmt/0003). */
   void
-  endEncoder() {
+  endEncoder(bool next_pass_may_join) {
     assert(within_encoder);
     within_encoder = false;
-    previous_offset = ~0uLL;
+    if (!next_pass_may_join)
+      previous_offset = kCountingOff;
+    else if (previous_offset != kCountingOff)
+      previous_offset = kStillCounting;
     if (current_data_is_dirty) {
       next_offset++;
       current_data_is_dirty = false;
@@ -73,9 +82,12 @@ private:
     return ~0uLL;
   };
 
+  static constexpr uint64_t kCountingOff = ~0uLL;
+  static constexpr uint64_t kStillCounting = ~1uLL; /* never a real offset, so the next draw always states its mode */
+
   bool within_encoder = false;
   bool current_data_is_dirty = false;
-  uint64_t previous_offset = ~0uLL;
+  uint64_t previous_offset = kCountingOff;
   uint64_t next_offset = 0;
 };
 

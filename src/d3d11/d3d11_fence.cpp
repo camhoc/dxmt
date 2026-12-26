@@ -160,6 +160,19 @@ CreateFence(MTLD3D11Device *pDevice, UINT64 InitialValue, D3D11_FENCE_FLAG Flags
   return fence->QueryInterface(riid, ppFence);
 }
 
+/* madeira-bcd: lsfg bridge (from Porthole's patch 0191, by way of BCD): a fence whose Metal shared event the caller
+ * gets as well (the Lossless Scaling bridge for Direct3D 12 games waits on it from another Metal queue). */
+HRESULT
+CreateFenceExposingEvent(MTLD3D11Device *pDevice, UINT64 InitialValue, obj_handle_t *pEvent, ID3D11Fence **ppFence) {
+  auto event = pDevice->GetMTLDevice().newSharedEvent();
+  if (!event)
+    return E_FAIL;
+  event.signalValue(InitialValue);
+  *pEvent = event.handle;
+  auto fence = new MTLD3D11FenceImpl(pDevice, std::move(event), 0);
+  return fence->QueryInterface(__uuidof(ID3D11Fence), reinterpret_cast<void **>(ppFence));
+}
+
 HRESULT
 OpenSharedFence(MTLD3D11Device *pDevice, HANDLE hResource,
                 REFIID riid, void **ppFence) {

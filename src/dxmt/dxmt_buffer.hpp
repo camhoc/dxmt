@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include <atomic>
 
 #include "Metal.hpp"
 #include "dxmt_deptrack.hpp"
@@ -162,7 +163,10 @@ public:
   small_vector<GenericAccessTracker, 1> fenceTrackers;
 
 private:
-  BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags);
+  /* earlier_allocations: how many this Buffer made before this one (small-buffers) */
+  BufferAllocation(
+      WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint32_t earlier_allocations
+  );
   BufferAllocation(
       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
       uint64_t heap_offset
@@ -182,6 +186,7 @@ private:
   uint32_t current_suballocation_ = 0;
   uint32_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
+  uint32_t small_first_bytes_ = 0; /* small-buffers: counted in g_small_first_live until free() */
 
   void * placed_buffer = nullptr;
 #if defined(__i386__) && !defined(DXMT_MADEIRA)
@@ -233,6 +238,7 @@ public:
 private:
   void prepareAllocationViews(BufferAllocation *allocation);
 
+  std::atomic<uint32_t> allocations_made_ = {0u}; /* small-buffers */
   uint64_t length_;
 
   Rc<BufferAllocation> current_;

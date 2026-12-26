@@ -21,6 +21,7 @@
 #include "com/com_pointer.hpp"
 #include "config/config.hpp"
 #include "d3d11_device.hpp"
+#include "d3d11_unreal_rhi.hpp"
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
@@ -242,6 +243,9 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
       return hr;
     }
   }
+#ifdef _WIN64
+  AllowUnrealRhiThread();
+#endif
   // Write back whatever info the application requested
   if (pFeatureLevel)
     *pFeatureLevel = device->GetFeatureLevel();

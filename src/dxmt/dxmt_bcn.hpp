@@ -18,8 +18,17 @@
  *   - BC7 anchor indices: the first index of each subset is stored with one bit
  *     fewer, because its high bit is implied zero.
  * ==========================================================================*/
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+
+/* 1 where dxmt_bcn.cpp has the NEON whole-image decoder: ARM64 and ARM64EC. The
+ * i386 and x64 builds, which run translated, keep the scalar loop below. */
+#if defined(__aarch64__) || defined(__arm64ec__)
+#define DXMT_BCN_NEON 1
+#else
+#define DXMT_BCN_NEON 0
+#endif
 
 namespace dxmt {
 
@@ -138,9 +147,8 @@ void bcn_bc7_block(const uint8_t *blk, uint8_t out[64]);
 /* ml1012: the per-image loop used to live in dxmt_resource_initializer.cpp,
  * where only the D3D11 initial-data path could reach it. The D3D9 frontend
  * needs the same loop from its upload funnel, so a header-only copy lives
- * here beside the block decoders. It produces the same texels as
- * bc_decode_image() in dxmt_resource_initializer.cpp, which is deliberately
- * left untouched so the D3D11 path does not change.
+ * here beside the block decoders. bc_decode_image() in
+ * dxmt_resource_initializer.cpp, the D3D11 path, calls it too.
  *
  * `kind` is the shared tag: 1=BC1 2=BC2 3=BC3 4=BC4u 5=BC5u 7=BC7 14=BC4s
  * 15=BC5s, 0 = not decodable. BC6H has no tag: its destination is RGBA16F
@@ -166,6 +174,14 @@ static inline uint64_t bcn_decoded_bytes(int kind, uint32_t width, uint32_t heig
   return (uint64_t)width * bcn_texel_size(kind) * height;
 }
 
+#if DXMT_BCN_NEON
+/* bcn_decode_image() below calls this; dst_pitch is never 0 here. False: `kind`
+ * has no decoder and nothing was written. */
+bool bcn_decode_image_neon(
+    const uint8_t *src, size_t src_pitch, uint8_t *dst, size_t dst_pitch, uint32_t width, uint32_t height, int kind
+);
+#endif
+
 /* Decode one subresource. `src_pitch` is the BC row pitch (bytes per ROW OF
  * BLOCKS, which is what D3D9's LockRect pitch and D3D11's RowPitch both are);
  * `dst_pitch` is the destination row pitch in bytes, 0 meaning tightly packed.
@@ -184,6 +200,10 @@ bcn_decode_image(
   const uint32_t tsz = bcn_texel_size(kind);
   if (dst_pitch == 0)
     dst_pitch = (size_t)width * tsz;
+#if DXMT_BCN_NEON
+  if (bcn_decode_image_neon(src, src_pitch, dst, dst_pitch, width, height, kind))
+    return;
+#endif
   uint8_t texels[64];
   for (uint32_t by = 0; by < by_n; by++) {
     const uint8_t *row = src + (size_t)by * src_pitch;

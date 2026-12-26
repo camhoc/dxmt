@@ -77,6 +77,10 @@ private:
   uint32_t burst_ = 0;             /* renames since that completion */
   uint32_t demand_ = 0;            /* recent peak of burst_, decays by 1/8 */
   uint32_t reserve_ = 64;
+  void popFront();
+  void pushBack(Rc<BufferAllocation> &&allocation, uint64_t will_free_at);
+  uint64_t disorder_ = 0;          /* front entries to go before the queue is in order again, 0 = it is */
+  uint64_t lost_ = 0;              /* names thrown away and not made again yet, for [off-fix] */
 };
 
 class DynamicLinearTexture {

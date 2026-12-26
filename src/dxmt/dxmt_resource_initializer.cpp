@@ -366,38 +366,7 @@ uint32_t bc_decode_texel_size(int kind) {
 
 void bc_decode_image(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t width,
                             uint32_t height, int kind) {
-  const uint32_t bx_n = (width + 3) / 4, by_n = (height + 3) / 4;
-  const size_t blk_bytes = (kind == 1 || kind == 4 || kind == 14) ? 8 : 16;
-  const uint32_t tsz = bc_decode_texel_size(kind);
-  const size_t dst_pitch = (size_t)width * tsz;
-  uint8_t texels[64];
-  for (uint32_t by = 0; by < by_n; by++) {
-    const uint8_t *row = src + (size_t)by * src_pitch;
-    for (uint32_t bx = 0; bx < bx_n; bx++) {
-      const uint8_t *b = row + bx * blk_bytes;
-      switch (kind) {
-      case 1:  bcn_bc1_block(b, texels, /*punchthrough=*/true); break;
-      case 2:  bcn_bc2_block(b, texels); break;
-      case 3:  bcn_bc3_block(b, texels); break;
-      case 4:  bcn_bc4_block(b, texels, false); break;
-      case 14: bcn_bc4_block(b, texels, true);  break;
-      case 5:  bcn_bc5_block(b, texels, false); break;
-      case 15: bcn_bc5_block(b, texels, true);  break;
-      case 7:  bcn_bc7_block(b, texels); break;
-      default: memset(texels, 0, sizeof(texels)); break;
-      }
-      for (uint32_t ty = 0; ty < 4; ty++) {
-        const uint32_t y = by * 4 + ty;
-        if (y >= height) break;
-        for (uint32_t tx = 0; tx < 4; tx++) {
-          const uint32_t x = bx * 4 + tx;
-          if (x >= width) break;
-          memcpy(dst + (size_t)y * dst_pitch + (size_t)x * tsz,
-                 texels + (size_t)(ty * 4 + tx) * tsz, tsz);
-        }
-      }
-    }
-  }
+  bcn_decode_image(src, src_pitch, dst, 0, width, height, kind);
 }
 
 void bc_decode_image_half(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t width,

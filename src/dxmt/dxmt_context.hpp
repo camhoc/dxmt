@@ -219,6 +219,7 @@ struct RenderEncoderData : EncoderData {
   uint8_t dsv_readonly_flags;
   uint8_t render_target_count;
   bool use_visibility_result = 0;
+  bool madeira_vis_off_first = 0; /* vis-merge: the first draw had to turn counting off, left on by an earlier pass */
   bool use_tessellation = 0;
   bool use_geometry = 0;
   bool madeira_argbuf_inline = 0; /* pass-merge-argbuf-1: the command list starts by binding its own argument buffer */

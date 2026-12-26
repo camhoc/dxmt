@@ -1644,6 +1644,14 @@ ArgumentEncodingContext::startBlitPass() {
   return encoder_info;
 }
 
+/* MADEIRA (vis-merge): on by default; off: env.MADEIRA_DXMT_VIS_MERGE = 0.
+ * See VisibilityResultOffsetBumpState::endEncoder. */
+static bool
+visMergeOn() {
+  static const bool on = env::getEnvVar("MADEIRA_DXMT_VIS_MERGE") != "0";
+  return on;
+}
+
 void
 ArgumentEncodingContext::endPass() {
   assert(encoder_current);
@@ -1652,7 +1660,7 @@ ArgumentEncodingContext::endPass() {
 
   if (encoder_current->id != ~0ull) {
     if (encoder_current->type == EncoderType::Render) {
-      vro_state_.endEncoder();
+      vro_state_.endEncoder(visMergeOn());
       auto render_encoder = static_cast<RenderEncoderData *>(encoder_current);
 
       if (render_encoder->depth.attachment && !(render_encoder->dsv_readonly_flags & 1))
@@ -1714,6 +1722,8 @@ ArgumentEncodingContext::bumpVisibilityResultOffset() {
     if (~offset == 0) {
       cmd.mode = WMTVisibilityResultModeDisabled;
       cmd.offset = 0;
+      if (!render_encoder->use_visibility_result)
+        render_encoder->madeira_vis_off_first = true;
     } else {
       cmd.mode = WMTVisibilityResultModeCounting;
       cmd.offset = offset << 3;
@@ -2697,6 +2707,13 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       );
       r1->gs_arg_marshal_tasks = std::move(r0->gs_arg_marshal_tasks);
       r1->ts_arg_marshal_tasks = std::move(r0->ts_arg_marshal_tasks);
+      if (r0->use_visibility_result && r1->madeira_vis_off_first) {
+        static std::atomic<uint64_t> joined{0};
+        const auto total = joined.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (total == 1 || total == 1000)
+          Logger::info(str::format("[vis-merge] a pass without a visibility query was joined to one that was still counting, counting is off between them, times=", total));
+      }
+      r1->madeira_vis_off_first = r0->madeira_vis_off_first;
       r1->use_visibility_result = r0->use_visibility_result || r1->use_visibility_result;
 
       r1->fence_update.merge(r0->fence_update);

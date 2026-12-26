@@ -162,6 +162,44 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
       pDevice, shader, std::move(proc), func_name, variant_digest);
 };
 
+uint32_t
+IntegerTargetClasses(const WMTPixelFormat *formats, unsigned count) {
+  static const bool on = env::getEnvVar("MADEIRA_DXMT_INT_TARGET") != "0";
+  uint32_t classes = 0;
+  if (!on)
+    return 0;
+  for (unsigned i = 0; i < count && i < 8; i++) {
+    switch (ORIGINAL_FORMAT(formats[i])) {
+    case WMTPixelFormatR8Uint:
+    case WMTPixelFormatR16Uint:
+    case WMTPixelFormatRG8Uint:
+    case WMTPixelFormatR32Uint:
+    case WMTPixelFormatRG16Uint:
+    case WMTPixelFormatRGBA8Uint:
+    case WMTPixelFormatRGB10A2Uint:
+    case WMTPixelFormatRG32Uint:
+    case WMTPixelFormatRGBA16Uint:
+    case WMTPixelFormatRGBA32Uint:
+      classes |= 1u << (i * 2);
+      break;
+    case WMTPixelFormatR8Sint:
+    case WMTPixelFormatR16Sint:
+    case WMTPixelFormatRG8Sint:
+    case WMTPixelFormatR32Sint:
+    case WMTPixelFormatRG16Sint:
+    case WMTPixelFormatRGBA8Sint:
+    case WMTPixelFormatRG32Sint:
+    case WMTPixelFormatRGBA16Sint:
+    case WMTPixelFormatRGBA32Sint:
+      classes |= 2u << (i * 2);
+      break;
+    default:
+      break;
+    }
+  }
+  return classes;
+}
+
 template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
@@ -172,6 +210,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.unorm_output_reg_mask);
   h.update(variant.dual_source_blending);
   h.update(variant.disable_depth_output);
+  if (variant.integer_targets) /* only then, so every other shader keeps its place in the cache */
+    h.update(variant.integer_targets);
   auto variant_digest = h.final();
   std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
 
@@ -184,6 +224,12 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data.disable_depth_output = variant.disable_depth_output;
     data.unorm_output_reg_mask = variant.unorm_output_reg_mask;
     memset(data.pixel_formats, 0, sizeof(data.pixel_formats));
+    for (unsigned i = 0; i < 8; i++) {
+      /* the translator only reads the component type out of the format */
+      const uint32_t type = (variant.integer_targets >> (i * 2)) & 3;
+      if (type)
+        data.pixel_formats[i] = type == 1 ? WMTPixelFormatRGBA32Uint : WMTPixelFormatRGBA32Sint;
+    }
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;

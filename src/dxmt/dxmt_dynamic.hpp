@@ -39,6 +39,7 @@ public:
   }
 
   DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags);
+  ~DynamicBuffer();
 
   struct QueueEntry {
     Rc<BufferAllocation> allocation;
@@ -66,6 +67,16 @@ private:
   uint32_t name_suballocation_ = 0;
   bool owned_by_command_list_ = false;
   bool trimmed_last_ = false;      /* ml685: trim-regret latch */
+
+  /* MADEIRA (dyn-fast): how many finished names are worth keeping. All under mutex_. */
+  uint64_t walkCensus(uint64_t coherent_seq_id);
+  uint32_t dynReserve(uint64_t coherent_seq_id, uint64_t length);
+  uint64_t walked_at_ = 0;         /* sequence of the last statistics walk */
+  uint64_t burst_seq_ = 0;         /* completion the current count belongs to */
+  uint64_t reserved_bytes_ = 0;    /* held from the shared budget */
+  uint32_t burst_ = 0;             /* renames since that completion */
+  uint32_t demand_ = 0;            /* recent peak of burst_, decays by 1/8 */
+  uint32_t reserve_ = 64;
 };
 
 class DynamicLinearTexture {

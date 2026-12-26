@@ -133,6 +133,8 @@ struct PerfTimer {   /* ml1254: adds its lifetime to a counter */
   }
 };
 inline PerfCounters g_perf;
+/* madeira [getdata-rest-auto]: set once by AccountGpuTime, never cleared. */
+inline std::atomic<bool> g_getdata_storm{false};
 
 class CommandQueue;
 

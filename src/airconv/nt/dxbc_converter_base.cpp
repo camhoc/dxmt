@@ -55,6 +55,32 @@ GetArrayType(llvm::Value *Array) {
   return llvm::cast<llvm::ArrayType>(llvm::cast<llvm::PointerType>(Array->getType())->getNonOpaquePointerElementType());
 }
 
+/* temp-regs: from hanzpo/dxmt 48259b2c "perf(airconv): keep small dynamically indexed temp arrays in registers"
+ * (hanzpo, Oct 3 2026, LGPL-2.1-or-later), seen through fxgl/steamac host/dxmt/patches/0022.
+ * One x#[r#.x] keeps the whole x# array in thread memory, because SROA only promotes arrays that are read and
+ * written at constant places. For arrays of up to 8 registers the access becomes a chain of selects, so the
+ * array can live in registers. Off by default: MADEIRA_DXMT_TEMP_REGS = 1 turns it on, and dxmt_shader_cache.cpp
+ * keeps a separate cache file for it. The first such array is named in the log either way. */
+constexpr unsigned kMaxSelectLoweredIndexableTempRegisters = 8;
+
+static bool
+madeira_temp_regs() {
+  static int mode = -1;
+  if (mode < 0) {
+    const char *e = getenv("MADEIRA_DXMT_TEMP_REGS");
+    mode = (e && e[0] == '1') ? 1 : 0;
+    fprintf(stderr, "[temp-regs] a shader looks things up in a small array of its own: kept in %s\n",
+            mode ? "registers (MADEIRA_DXMT_TEMP_REGS=1)" : "memory (MADEIRA_DXMT_TEMP_REGS=1 keeps it in registers)");
+  }
+  return mode != 0;
+}
+
+static bool
+UseSelectLowering(llvm::Value *Index, llvm::ArrayType *TyHandle, unsigned VecSize) {
+  return !llvm::isa<llvm::ConstantInt>(Index) &&
+         TyHandle->getNumElements() / VecSize <= kMaxSelectLoweredIndexableTempRegisters && madeira_temp_regs();
+}
+
 llvm::Value *
 Converter::LoadOperandIndex(const IndexByTempComponent &SrcOpIndex) {
   auto Comp = SrcOpIndex.component;
@@ -314,24 +340,31 @@ Converter::LoadOperand(const SrcOperandIndexableTemp &SrcOp, mask_t Mask) {
   auto TyHandle = GetArrayType(Handle);
   auto Index = LoadOperandIndex(SrcOp.regindex);
   auto TyInt = air.getIntTy();
+  auto VecSize = regfile.vec_size;
+
+  auto LoadElement = [&](llvm::Value *RegIndex, unsigned Comp) -> llvm::Value * {
+    auto Ptr = ir.CreateGEP(
+        TyHandle, Handle, {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(RegIndex, ir.getInt32(VecSize)), ir.getInt32(Comp))}
+    );
+    return ir.CreateLoad(TyInt, Ptr);
+  };
+  auto LoadComponent = [&](unsigned Comp) -> llvm::Value * {
+    if (!UseSelectLowering(Index, TyHandle, VecSize))
+      return LoadElement(Index, Comp);
+    llvm::Value *Value = LoadElement(ir.getInt32(0), Comp);
+    for (unsigned Reg = 1; Reg < TyHandle->getNumElements() / VecSize; Reg++)
+      Value = ir.CreateSelect(ir.CreateICmpEQ(Index, ir.getInt32(Reg)), LoadElement(ir.getInt32(Reg), Comp), Value);
+    return Value;
+  };
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(Index, ir.getInt32(regfile.vec_size)), ir.getInt32(Comp))}
-    );
-    auto ValueInt = ir.CreateLoad(TyInt, Ptr);
-    return ApplySrcModifier(SrcOp._, ValueInt, Mask);
+    return ApplySrcModifier(SrcOp._, LoadComponent(Comp), Mask);
   }
 
-  auto TyIntVec = air.getIntTy(regfile.vec_size);
+  auto TyIntVec = air.getIntTy(VecSize);
   llvm::Value *ValueIntVec = llvm::PoisonValue::get(TyIntVec);
   for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, SrcOp._.swizzle))) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(Index, ir.getInt32(regfile.vec_size)), ir.getInt32(DstComp))}
-    );
-    ValueIntVec = ir.CreateInsertElement(ValueIntVec, ir.CreateLoad(TyInt, Ptr), DstComp);
+    ValueIntVec = ir.CreateInsertElement(ValueIntVec, LoadComponent(DstComp), DstComp);
   }
   return ApplySrcModifier(SrcOp._, ValueIntVec, Mask);
 }
@@ -752,13 +785,29 @@ Converter::StoreOperand(const DstOperandIndexableTemp &DstOp, llvm::Value *Value
   auto Handle = regfile.ptr_int_vec;
   auto TyHandle = GetArrayType(Handle);
   auto Index = LoadOperandIndex(DstOp.regindex);
+  auto VecSize = regfile.vec_size;
+
+  auto ElementPtr = [&](llvm::Value *RegIndex, unsigned Comp) {
+    return ir.CreateInBoundsGEP(
+        TyHandle, Handle, {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(RegIndex, ir.getInt32(VecSize)), ir.getInt32(Comp))}
+    );
+  };
+
+  if (UseSelectLowering(Index, TyHandle, VecSize)) {
+    // write every register, keeping the old value where the index doesn't match
+    auto TyInt = air.getIntTy();
+    for (unsigned Reg = 0; Reg < TyHandle->getNumElements() / VecSize; Reg++) {
+      auto Match = ir.CreateICmpEQ(Index, ir.getInt32(Reg));
+      for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
+        auto Ptr = ElementPtr(ir.getInt32(Reg), DstComp);
+        ir.CreateStore(ir.CreateSelect(Match, ExtractElement(ValueInt, SrcComp), ir.CreateLoad(TyInt, Ptr)), Ptr);
+      }
+    }
+    return;
+  }
 
   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
-    auto Ptr = ir.CreateInBoundsGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(Index, ir.getInt32(regfile.vec_size)), ir.getInt32(DstComp))}
-    );
-    ir.CreateStore(ExtractElement(ValueInt, SrcComp), Ptr);
+    ir.CreateStore(ExtractElement(ValueInt, SrcComp), ElementPtr(Index, DstComp));
   }
 }
 

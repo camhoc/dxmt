@@ -98,17 +98,26 @@ struct ShaderVariantVertex {
   }
 };
 
+/* madeira [int-target]: two bits per colour attachment, 1 = unsigned integer, 2 = signed integer, 0 = anything else.
+ * Direct3D 11 lets a shader that declares a float4 output draw into an integer target and keeps the bits as they are;
+ * Metal refuses such a pipeline ("output of type float4 is not compatible with a MTLPixelFormatRGBA32Uint color
+ * attachment"), and every draw with it was skipped. With this the translator declares the output with the target's own
+ * type, as the Direct3D 12 path already does. Off: env.MADEIRA_DXMT_INT_TARGET = 0. */
+uint32_t IntegerTargetClasses(const WMTPixelFormat *formats, unsigned count);
+
 struct ShaderVariantPixel {
   using this_type = ShaderVariantPixel;
   uint32_t sample_mask;
   bool dual_source_blending;
   bool disable_depth_output;
   uint32_t unorm_output_reg_mask;
+  uint32_t integer_targets = 0;
   bool operator==(const this_type &rhs) const {
     return sample_mask == rhs.sample_mask &&
            dual_source_blending == rhs.dual_source_blending &&
            disable_depth_output == rhs.disable_depth_output &&
-           unorm_output_reg_mask == rhs.unorm_output_reg_mask;
+           unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
+           integer_targets == rhs.integer_targets;
   }
 };
 

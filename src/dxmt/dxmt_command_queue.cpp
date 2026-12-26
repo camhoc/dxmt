@@ -18,6 +18,7 @@
  */
 
 #include "dxmt_command_queue.hpp"
+#include "dxmt_getdata_storm.hpp"
 #include "Metal.hpp"
 #include "dxmt_statistics.hpp"
 #include "util_env.hpp"
@@ -295,6 +296,10 @@ CommandQueue::AccountGpuTime(obj_handle_t cmdbuf, uint64_t frame) {
   const double waits = take(g_perf.map_waits), wait_ms = take(g_perf.map_wait_ns) / 1e6,
                unsubmitted = take(g_perf.map_waits_unsubmitted);
   const double pe = take(g_perf.polls_event), po = take(g_perf.polls_other);
+  /* madeira [getdata-rest-auto] */
+  if (getdataPollStorm(pe + po, frames) && !g_getdata_storm.exchange(true, std::memory_order_relaxed))
+    ERR("[getdata-storm] ", uint64_t((pe + po) / frames), " not-ready query polls a frame: a thread asks the GPU in a "
+        "closed loop; it rests between polls from now on unless MADEIRA_D3D11_GETDATA_PARK is set");
   const double draws = take(g_perf.draws), tess = take(g_perf.draws_tess), gs = take(g_perf.draws_gs);
   const double dec_ms = take(g_perf.decode_ns) / 1e6, refill_ms = take(g_perf.refill_ns) / 1e6;
   const double rw_ms = take(g_perf.refill_worker_ns) / 1e6, rq = take(g_perf.refill_queued),

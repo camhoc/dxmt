@@ -7,6 +7,7 @@
 #include "dxmt_command_queue.hpp"
 #include "d3d11_context_impl.cpp"
 #include "dxmt_context.hpp"
+#include "dxmt_getdata_storm.hpp"
 #include "dxmt_staging.hpp"
 #include "util_env.hpp"
 #include <chrono>
@@ -19,19 +20,21 @@ namespace dxmt {
  * env.MADEIRA_D3D11_GETDATA_PARK = 1 in ONE game's own config turns it on. */
 /* madeira [getdata-rest]: 2 = the parked thread sleeps instead of yielding in a
  * loop, and occlusion queries are covered too. */
+/* madeira [getdata-rest-auto]: unset = automatic. Nothing changes until the finish
+ * thread has measured a polling storm (CommandQueue::AccountGpuTime); from then on 2. */
 static int
 d3d11GetDataParkMode() {
   static const int mode = [] {
     auto value = env::getEnvVar("MADEIRA_D3D11_GETDATA_PARK");
-    int m = value == "1" ? 1 : value == "2" ? 2 : 0;
+    int m = getdataParkSetting(value);
     Logger::info(
         "[d3d11-getdata-park] rev=dxmt-getdata-park-2 " +
-        std::string(m == 2 ? "rest" : m ? "on" : "off") +
-        " (MADEIRA_D3D11_GETDATA_PARK=1 parks event-query GetData spin loops, 2 sleeps in them)"
+        std::string(m == kGetDataParkAuto ? "auto" : m == 2 ? "rest" : m ? "on" : "off") +
+        " (MADEIRA_D3D11_GETDATA_PARK=1 parks event-query GetData spin loops, 2 sleeps in them, unset: 2 once a storm is measured)"
     );
     return m;
   }();
-  return mode;
+  return getdataParkEffective(mode, g_getdata_storm.load(std::memory_order_relaxed));
 }
 
 static bool

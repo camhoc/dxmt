@@ -1595,6 +1595,16 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT MaxLatency) override {
+    /* MADEIRA [dxgi-latency-zero]: DXGI defines 0 as "back to the default of 3" (IDXGIDevice1). Kept as 0,
+     * PresentBoundary waits for the frame just presented, so the CPU and the GPU never overlap.
+     * Found by mavrik-engine (camsteinberg/mavrik-engine, dxmt/patches/0001, LGPL-2.1-or-later), read in
+     * ThallesP/macron. env.MADEIRA_DXGI_LATENCY_ZERO = 0: the 0 is kept, as before. */
+    if (!MaxLatency && env::getEnvVar("MADEIRA_DXGI_LATENCY_ZERO") != "0") {
+      static std::atomic<bool> said{false};
+      if (!said.exchange(true))
+        fprintf(stderr, "[dxgi-latency-zero] the game asked for frame latency 0, DXGI's word for the default: 3\n");
+      MaxLatency = 3;
+    }
     cmd_queue_.SetMaxLatency(MaxLatency);
     return S_OK;
   }

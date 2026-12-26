@@ -1567,8 +1567,18 @@ CREATES(_MTLDevice_newTexture)(void *obj) {
 /* dxmt-mtl-tex-fail: ported from BCD 0.1.1023 tools/patch-winemetal-mtl-tex-fail.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
   /* madeira-bcd: mtl-tex-fail (night round 2026-11-11, G10 S9: The Witness, Tomb Raider, Transformers, Danganronpa): Metal's descriptor validation
    * aborts the process (SIGABRT, not an exception) on a size beyond the device's limit; refuse the sizes no Apple GPU accepts. */
-  if (desc.textureType != MTLTextureTypeTextureBuffer &&
-      (desc.width > 32768 || desc.height > 32768 || desc.depth > 2048 || desc.arrayLength > 2048) &&
+  const BOOL tex_above_limit = desc.textureType != MTLTextureTypeTextureBuffer &&
+      (desc.width > 32768 || desc.height > 32768 || desc.depth > 2048 || desc.arrayLength > 2048);
+  if (tex_above_limit && !(getenv("DXMT_MTL_TEX_FAIL") && !strcmp(getenv("DXMT_MTL_TEX_FAIL"), "1"))) {
+    /* off-fix-signs (log only): Metal ends the program in the next call; the size and the switch are named first */
+    static unsigned off_said;
+    if (__atomic_fetch_add(&off_said, 1, __ATOMIC_RELAXED) < 4)
+      fprintf(stderr, "[off-fix] a texture of %lux%lux%lu (array %lu, format %lu) is above every Apple GPU's limit and Metal stops on it "
+              "(env.DXMT_MTL_TEX_FAIL = 1 refuses it instead)\n",
+              (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth, (unsigned long)desc.arrayLength,
+              (unsigned long)desc.pixelFormat);
+  }
+  if (tex_above_limit &&
       getenv("DXMT_MTL_TEX_FAIL") && !strcmp(getenv("DXMT_MTL_TEX_FAIL"), "1")) {   /* off unless 1 */
     static unsigned madeira_tex_refused;
     unsigned n = __atomic_add_fetch(&madeira_tex_refused, 1, __ATOMIC_RELAXED);
@@ -2274,6 +2284,30 @@ CREATES(_MTLDevice_newComputePipelineState)(void *obj) {
   return STATUS_SUCCESS;
 }
 
+/* dx11-capture (madeira_dx11_capture.h): "Capture the next frame" in the games DXMT draws. */
+static int wmt_render_cmd_is_draw(uint32_t type);
+static int wmt_compute_cmd_is_dispatch(uint32_t type);
+static uint64_t c11_memory_left(void) {
+  task_vm_info_data_t vm;
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) != KERN_SUCCESS) return 0;
+  return madeira_avail_memory(vm.phys_footprint);
+}
+static int c11_png(uint8_t *rgb, unsigned w, unsigned h, const char *path) {
+  CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+  CGDataProviderRef data = CGDataProviderCreateWithData(NULL, rgb, (size_t)w * h * 3, NULL);
+  CGImageRef image = CGImageCreate(w, h, 8, 24, (size_t)w * 3, space, (CGBitmapInfo)kCGImageAlphaNone, data, NULL, false, kCGRenderingIntentDefault);
+  int ok = 0;
+#if TARGET_OS_IOS
+  if (image) ok = [UIImagePNGRepresentation([UIImage imageWithCGImage:image]) writeToFile:[NSString stringWithUTF8String:path] atomically:NO];
+#endif
+  CGImageRelease(image);
+  CGDataProviderRelease(data);
+  CGColorSpaceRelease(space);
+  return ok;
+}
+#include "madeira_dx11_capture.h"
+
 static NTSTATUS
 _MTLCommandBuffer_blitCommandEncoder(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
@@ -2286,6 +2320,7 @@ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
     return STATUS_SUCCESS;
   }
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle blitCommandEncoder];
+  if (c11_active()) c11_opened((id<MTLCommandBuffer>)params->handle, (id)params->ret, C11_BLIT, NULL);   /* dx11-capture */
   if (params->ret && madeira_frame_hooks_on()) ios_frame_pass(1, 0, 0, 0);
   return STATUS_SUCCESS;
 }
@@ -2309,6 +2344,7 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
   if (!params->ret)
     params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle
         computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+  if (c11_active()) c11_opened((id<MTLCommandBuffer>)params->handle, (id)params->ret, C11_COMPUTE, NULL);   /* dx11-capture */
   if (params->ret && madeira_frame_hooks_on()) ios_frame_pass(2, 0, 0, 0);
   return STATUS_SUCCESS;
 }
@@ -2414,7 +2450,10 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   }
 
   madeira_pt_attach_render((id<MTLCommandBuffer>)params->handle, descriptor, info); /* pass-time-1: no-op unless MADEIRA_PASS_TIME_TRACE */
+  const int capture = c11_active();   /* dx11-capture */
+  if (capture) c11_pass(descriptor);
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
+  if (capture) c11_opened((id<MTLCommandBuffer>)params->handle, (id)params->ret, C11_RENDER, info);
 
   /* Count realized native passes, including clears and the final present.
    * No new PE ABI or emulated hot-path counters are needed. */
@@ -2450,7 +2489,8 @@ _MTLCommandEncoder_endEncoding(void *obj) {
     wmtr_call(RM_OP_END_ENCODING, &a, sizeof a, 0, 0, 0);
     return STATUS_SUCCESS;
   }
-  [(id<MTLCommandEncoder>)params->handle endEncoding];
+  if (c11_active()) c11_end((id<MTLCommandEncoder>)params->handle);   /* dx11-capture: what the pass left behind */
+  else [(id<MTLCommandEncoder>)params->handle endEncoding];
   return STATUS_SUCCESS;
 }
 
@@ -3313,8 +3353,24 @@ static int wmt_nil_pso_skip_on(void) {
   return on;
 }
 
+/* madeira [async-pso] (see d3d11_context_impl.cpp): env MADEIRA_DXMT_ASYNC_PSO = 1. d3d11.dll sends a nil render PSO
+ * while the real one is still being built, so its draws are left out here too. Render only; d3d11.dll counts them. */
+static int wmt_async_pso_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_DXMT_ASYNC_PSO");
+    int v = e && e[0] == '1' && e[1] == '\0';
+    if (v)
+      fprintf(stderr, "[async-pso] on (MADEIRA_DXMT_ASYNC_PSO=1)\n");
+    on = v;
+  }
+  return on;
+}
+
 static void wmt_nil_pso_note(int compute) {
   static unsigned seen[2];
+  if (!compute && wmt_async_pso_on())
+    return;
   if (seen[compute]++ < 8)
     fprintf(stderr, "[nil-pso-skip] nil %s PSO (%s)\n", compute ? "compute" : "render",
             wmt_nil_pso_skip_on() ? "its draws skipped" : "switch off, encoded as before");
@@ -3392,6 +3448,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     return STATUS_SUCCESS;
   }
   const struct wmtcmd_base *next = params->cmd_head.ptr;
+  if (c11_active()) c11_commands((id)params->encoder, next);   /* dx11-capture */
   wmt_census_batch(next, 1);
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
   MTLSize threadgroup_size = {0, 0, 0};
@@ -3577,6 +3634,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   wmt_shadow_batch(next);
   wmt_census_batch(next, 0);
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+  if (c11_active()) c11_commands(encoder, next);   /* dx11-capture */
   BOOL nil_pso = NO; /* [nil-pso-skip] only ever YES with the switch on */
   while (next) {
     if (nil_pso && wmt_render_cmd_is_draw(next->type)) {
@@ -3703,7 +3761,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
       if (!body->pso) {
         wmt_nil_pso_note(0);
-        if (wmt_nil_pso_skip_on()) {
+        if (wmt_nil_pso_skip_on() || wmt_async_pso_on()) {
           nil_pso = YES;
           break;
         }
@@ -5148,6 +5206,8 @@ void madeira_game_pause_gate(void) {
   pthread_mutex_unlock(&g_pause_mu);
 }
 
+static void madeira_capture_present(id<MTLCommandBuffer> cb);   /* dx11-capture, beside madeira_capture_request */
+
 static NTSTATUS
 _MTLCommandBuffer_presentDrawable(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
@@ -5158,6 +5218,7 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
     wmtr_call(RM_OP_PRESENT_DRAWABLE, &a, sizeof a, 0, 0, 0);
     return STATUS_SUCCESS;
   }
+  madeira_capture_present((id<MTLCommandBuffer>)params->handle);   /* dx11-capture */
   madeira_game_pause_gate();   /* pause-game */
   int mode = g_madeira_vsync_mode;
   {   /* madeira-bcd fps-gov (tools/patch-winemetal-fps-cap.py): the governor's frame cap, opt-in */
@@ -5225,6 +5286,7 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *params = obj;
+  madeira_capture_present((id<MTLCommandBuffer>)params->handle);   /* dx11-capture */
   madeira_game_pause_gate();   /* pause-game */
   madeira_log_present_cadence("presentDrawableAfterMinDuration", params->arg1);
   madeira_frame_mark_drawable((id)params->arg0);
@@ -7801,6 +7863,7 @@ _MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(void *obj) {
   }
 
   params->ret = (obj_handle_t)[cmdbuf blitCommandEncoderWithDescriptor:blit_desc];
+  if (c11_active()) c11_opened(cmdbuf, (id)params->ret, C11_BLIT, NULL);   /* dx11-capture */
 
   [blit_desc release];
   return STATUS_SUCCESS;
@@ -9260,9 +9323,26 @@ static NTSTATUS _MTLHeap_newTextureAtOffset_wow64(void *args) { (void)args; retu
 
 /* ml1098: runtime control (winemetal.h, struct madeira_ctl_args). */
 static volatile int g_madeira_capture_req;
+static volatile uint64_t g_madeira_capture_seen;   /* capture-dx12-note: when a D3D12 present last asked for requests */
+static volatile uint64_t g_madeira_capture_seen_dxmt;   /* dx11-capture: when DXMT last presented */
+/* 1 when a Direct3D 12 game drew within the last 5 seconds: the D3D12 runtime takes the request then. */
+static int madeira_capture_dx12(void) {
+  uint64_t seen = g_madeira_capture_seen;
+  return seen && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - seen < 5000000000ull;
+}
+/* 1 when a game that can be captured drew within the last 5 seconds: Direct3D 12, or DXMT's 9, 10 and 11 (dx11-capture). */
+int madeira_capture_ready(void) {   /* called from the app's UI */
+  uint64_t seen = g_madeira_capture_seen_dxmt;
+  return madeira_capture_dx12() || (seen && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - seen < 5000000000ull);
+}
 void madeira_capture_request(int frames) {   /* called from the app's UI */
   __sync_fetch_and_add(&g_madeira_capture_req, frames > 0 ? frames : 1);
   fprintf(stderr, "[capture] ml1098 UI requested %d frame(s)\n", frames);
+}
+static void madeira_capture_present(id<MTLCommandBuffer> cb) {   /* dx11-capture */
+  if (!c11_enabled()) return;
+  g_madeira_capture_seen_dxmt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  c11_present(cb, atomic_load_explicit(&g_madeira_present_count, memory_order_relaxed), &g_madeira_capture_req, madeira_capture_dx12());
 }
 /* ml1136: live GPU encoder-sync mode from the overlay (0 = no request). The D3D12
  * runtime polls it once per Present (op 6) and switches at a list boundary, so a
@@ -9596,6 +9676,7 @@ static NTSTATUS _madeira_ctl(void *args) {
   switch (a->op) {
   case 0: {
     int n;
+    g_madeira_capture_seen = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     do { n = g_madeira_capture_req; } while (n && !__sync_bool_compare_and_swap(&g_madeira_capture_req, n, 0));
     a->ret = (uint32_t)n;
     break;

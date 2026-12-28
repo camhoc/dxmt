@@ -83,9 +83,24 @@ PciDeviceId() {
 static constexpr NvU32 kDriverVersion = 58157;
 static constexpr const char *kDriverBranch = "r580_00";
 
+/*
+ * nvapi-stay (Madeira, 2026-12-26; env.MADEIRA_NVAPI_STAY = 0 turns it off). Windows has no nvapi64.dll without an NVIDIA card, so a DLL that is there and
+ * says "no NVIDIA card" is new to programs. SecretFlasherManaka has an nvapi64.dll of its own: this one was freed after that answer and the game's still called it, a jump into
+ * unloaded code. After that answer the DLL stays loaded until the program ends.
+ */
+static void
+StayLoaded() {
+  static const bool stay = env::getEnvVar("MADEIRA_NVAPI_STAY") != "0";
+  HMODULE self = nullptr;
+  if (stay && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                  reinterpret_cast<LPCWSTR>(&s_initialization_count), &self))
+    WARN("[nvapi-stay] could not stay loaded: ", GetLastError());
+}
+
 NVAPI_INTERFACE
 NvAPI_Initialize() {
   if (FAILED(DXGIGetDebugInterface1(0, DXMT_NVEXT_GUID, nullptr))) {
+    StayLoaded();
     return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
   }
   s_initialization_count++;

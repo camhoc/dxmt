@@ -23,6 +23,8 @@
 #include "dxmt_counter.hpp"
 #include "dxmt_subresource.hpp"
 #include "dxmt_texture.hpp"
+#include "util_env.hpp"
+#include <algorithm>
 
 struct MTL_RENDER_PASS_ATTACHMENT_DESC {
   uint32_t RenderTargetArrayLength;
@@ -196,6 +198,21 @@ template <typename A, typename B>
 inline bool
 CheckOverlap(const A *pViewA, const B *pViewB) {
   return pViewA && pViewB && pViewA->resource_ == pViewB->resource_ && pViewA->subset_.overlapWith(pViewB->subset_);
+}
+
+/* volume-slice-targets (env.MADEIRA_DXMT_VOLUME_SLICES = 0 turns it off). A volume's render targets are its slices (D3D11.3 5.3.7.2), which their one
+ * subresource does not tell apart: a call that bound several slices at once was taken for one surface bound twice and dropped, so the draws went to the
+ * targets of the call before. From Mullion (https://github.com/dttdrv/mullion, commit c8f56f74, a fork of DXMT, LGPL-2.1); the switch is Madeira's. */
+inline bool
+CheckOverlap(const D3D11RenderTargetView *pViewA, const D3D11RenderTargetView *pViewB) {
+  if (!CheckOverlap<D3D11RenderTargetView, D3D11RenderTargetView>(pViewA, pViewB))
+    return false;
+  static const bool by_slice = env::getEnvVar("MADEIRA_DXMT_VOLUME_SLICES") != "0";
+  if (!by_slice)
+    return true;
+  const auto &a = pViewA->pass_desc_, &b = pViewB->pass_desc_;
+  return a.DepthPlane < b.DepthPlane + std::max(b.RenderTargetArrayLength, 1u) &&
+         b.DepthPlane < a.DepthPlane + std::max(a.RenderTargetArrayLength, 1u);
 }
 
 template <typename View>
